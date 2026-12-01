@@ -72,9 +72,9 @@ func TestMakeModelFrame(t *testing.T) {
 		{ModelNameLite, 6, 7, 7},
 		{ModelName850, 6, 7, 0},
 	} {
-		for _, mesh := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s mesh=%v", tc.model, mesh), func(t *testing.T) {
-				m, err := MakeModelFrame("my-arm", tc.model, nil, nil, mesh, nil, logger, 0, 0, 0, 0)
+		for _, useMesh := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s mesh=%v", tc.model, useMesh), func(t *testing.T) {
+				m, err := MakeModelFrame("my-arm", tc.model, nil, nil, useMesh, nil, logger, 0, 0, 0, 0)
 				test.That(t, err, test.ShouldBeNil)
 				test.That(t, m.Name(), test.ShouldEqual, "my-arm")
 				test.That(t, len(m.DoF()), test.ShouldEqual, tc.dof)
@@ -87,7 +87,7 @@ func TestMakeModelFrame(t *testing.T) {
 						meshes++
 					}
 				}
-				if mesh {
+				if useMesh {
 					test.That(t, meshes, test.ShouldBeGreaterThan, 0)
 				} else {
 					test.That(t, meshes, test.ShouldEqual, 0)

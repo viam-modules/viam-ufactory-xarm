@@ -211,9 +211,9 @@ type Config struct {
 	Sensitivity  *int    `json:"collision_sensitivity,omitempty"`
 	BadJoints    []int   `json:"bad-joints"`
 	Motion       string  `json:"motion"`
-	// CollisionMeshes puts the shipped collision meshes on the links in place of the boxes
+	// UseCollisionMeshes puts the shipped collision meshes on the links in place of the boxes
 	// bounding them. Planning is slower against the meshes and the served model is larger.
-	CollisionMeshes bool `json:"collision_meshes,omitempty"`
+	UseCollisionMeshes bool `json:"use_collision_meshes,omitempty"`
 	// MeshDecimationRatios is the share of each link's collision mesh triangles kept, one entry
 	// per link in file order, 0.1 for any link the list does not reach or says 0 for. 1 keeps
 	// every triangle.
@@ -338,7 +338,7 @@ func lockedJointRangeDegs(current referenceframe.Input, joint referenceframe.Joi
 //
 // When armTypeCode matches a known hardware variant, 1305 on the xArm6, the variant's model
 // file is used. Pass 0 when variant information is not available. The links carry their
-// collision meshes, decimated by meshDecimationRatios, when mesh is set and the boxes bounding
+// collision meshes, decimated by meshDecimationRatios, when useMesh is set and the boxes bounding
 // them otherwise.
 //
 // speedDegsPerSec and accelDegsPerSec2 become every joint's velocity and acceleration limits, so
@@ -352,7 +352,7 @@ func MakeModelFrame(
 	modelName string,
 	badJoints []int,
 	current []referenceframe.Input,
-	mesh bool,
+	useMesh bool,
 	meshDecimationRatios []float64,
 	logger logging.Logger,
 	armTypeCode int,
@@ -365,7 +365,7 @@ func MakeModelFrame(
 		return nil, err
 	}
 	edits := []func(*commonpb.KinematicModel) error{boxCollisions}
-	if mesh {
+	if useMesh {
 		edits = []func(*commonpb.KinematicModel) error{decimateCollisions(meshDecimationRatios)}
 	}
 	model, err := loadKinematics(artifact.file, resourceName, edits...)
@@ -414,7 +414,7 @@ func MakeModelFrame(
 	if variant == "" {
 		variant = kinematicsBase
 	}
-	logger.Infof("kinematics: model=%s variant=%s file=%s collision_meshes=%v", modelName, variant, artifact.file, mesh)
+	logger.Infof("kinematics: model=%s variant=%s file=%s use_collision_meshes=%v", modelName, variant, artifact.file, useMesh)
 	return model, nil
 }
 
@@ -424,7 +424,7 @@ func newxArm(ctx context.Context, conf resource.Config, logger logging.Logger, m
 	if err != nil {
 		return nil, err
 	}
-	newConf.CollisionMeshes = wantsMesh(conf, newConf.CollisionMeshes, logger)
+	newConf.UseCollisionMeshes = wantsMesh(conf, newConf.UseCollisionMeshes, logger)
 
 	return NewXArm(ctx, conf.ResourceName(), newConf, logger, modelName, deps)
 }
@@ -544,7 +544,7 @@ func NewXArm(ctx context.Context, name resource.Name,
 	// The effective speeds, not the raw config ones, because an arm with no speed configured
 	// still moves at the module default and the model should say so.
 	x.model, err = MakeModelFrame(
-		name.Name, modelName, newConf.BadJoints, current, newConf.CollisionMeshes, newConf.MeshDecimationRatios, logger, x.detectedArm.armTypeCode,
+		name.Name, modelName, newConf.BadJoints, current, newConf.UseCollisionMeshes, newConf.MeshDecimationRatios, logger, x.detectedArm.armTypeCode,
 		float64(newConf.speed()), float64(newConf.acceleration()), x.moveHZ,
 	)
 	if err != nil {

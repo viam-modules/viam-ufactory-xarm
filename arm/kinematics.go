@@ -19,14 +19,9 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// kinematicsArtifact names the kinematic model file an (arm model, hardware variant) pair ships.
-// The files live under arm/kinematics and are the source, edited by hand with no generator
-// behind them. They point at the manufacturer's STL meshes under arm/meshes and the viewer's
-// GLB files under arm/3d_models.
+// kinematicsArtifact names the model file an arm or gripper model ships under arm/kinematics.
 type kinematicsArtifact struct {
-	// file is the base name of the model file, without the .json
-	file string
-	// variant is a short label used only in logs
+	file    string
 	variant string
 }
 
@@ -331,31 +326,31 @@ func makeGeometryModel(name string, geoms []spatialmath.Geometry) (referencefram
 	return cfg.ParseConfig(name)
 }
 
-// wantsMesh reads the collision_meshes choice. use_urdfs used to make the same choice, so a
-// config that still sets it and not collision_meshes gets what it asked for rather than a silent
+// wantsMesh reads the use_collision_meshes choice. use_urdfs used to make the same choice, so a
+// config that still sets it and not use_collision_meshes gets what it asked for rather than a silent
 // fall back to the boxes, and a warning either way.
 func wantsMesh(conf resource.Config, collisionMeshes bool, logger logging.Logger) bool {
 	if conf.Attributes.Has("use_urdfs") {
-		logger.Warn("use_urdfs is now collision_meshes, set that instead")
-		if !conf.Attributes.Has("collision_meshes") {
+		logger.Warn("use_urdfs is now use_collision_meshes, set that instead")
+		if !conf.Attributes.Has("use_collision_meshes") {
 			return conf.Attributes.Bool("use_urdfs", false)
 		}
 	}
 	return collisionMeshes
 }
 
-// newGripperKinematics builds the model a gripper reports to the frame system. With mesh set
+// newGripperKinematics builds the model a gripper reports to the frame system. With useMesh set
 // it is the shipped model file with its collision mesh decimated at ratio, nil meaning the
 // default, and each edit applied after that. Otherwise it carries the hand authored bounding
 // boxes boxGeoms produces, and the edits do not apply.
 func newGripperKinematics(
 	modelName string,
-	mesh bool,
+	useMesh bool,
 	ratio *float64,
 	boxGeoms func() ([]spatialmath.Geometry, error),
 	edits ...func(*commonpb.KinematicModel) error,
 ) (referenceframe.Model, error) {
-	if mesh {
+	if useMesh {
 		r := defaultMeshDecimationRatio
 		if ratio != nil {
 			r = *ratio

@@ -77,9 +77,9 @@ type GripperConfig struct {
 	// VacuumSealTimeoutMS is how long Grab waits for the vacuum seal sensor
 	// before reporting a miss. 0 means defaultVacuumSealTimeout.
 	VacuumSealTimeoutMS int `json:"vacuum_seal_timeout_ms,omitempty"`
-	// CollisionMeshes puts the shipped collision mesh on the model in place of the hand authored
+	// UseCollisionMeshes puts the shipped collision mesh on the model in place of the hand authored
 	// bounding boxes.
-	CollisionMeshes bool `json:"collision_meshes,omitempty"`
+	UseCollisionMeshes bool `json:"use_collision_meshes,omitempty"`
 	// MeshDecimationRatio is the share of the mesh's triangles kept, 0.1 when unset or 0, and 1
 	// keeps every triangle.
 	MeshDecimationRatio *float64 `json:"mesh_decimation_ratio,omitempty"`
@@ -137,8 +137,8 @@ type myGripperLite struct {
 
 	name resource.Name
 	mf   referenceframe.Model
-	// mesh is set when the model carries the shipped collision mesh rather than the boxes
-	mesh bool
+	// useMesh is set when the model carries the shipped collision mesh rather than the boxes
+	useMesh bool
 
 	arm      arm.Arm
 	isMoving atomic.Bool
@@ -155,8 +155,8 @@ func newGripperLite(ctx context.Context, deps resource.Dependencies, config reso
 		return nil, err
 	}
 
-	mesh := wantsMesh(config, newConf.CollisionMeshes, logger)
-	mf, err := newGripperKinematics(ModelNameGripperLite, mesh, newConf.MeshDecimationRatio, liteGripperGeometries)
+	useMesh := wantsMesh(config, newConf.UseCollisionMeshes, logger)
+	mf, err := newGripperKinematics(ModelNameGripperLite, useMesh, newConf.MeshDecimationRatio, liteGripperGeometries)
 	if err != nil {
 		return nil, fmt.Errorf("gripper_lite kinematics: %w", err)
 	}
@@ -164,7 +164,7 @@ func newGripperLite(ctx context.Context, deps resource.Dependencies, config reso
 	g := &myGripperLite{
 		name:     config.ResourceName(),
 		mf:       mf,
-		mesh:     mesh,
+		useMesh:  useMesh,
 		logger:   logger,
 		isMoving: atomic.Bool{},
 	}
@@ -259,7 +259,7 @@ func (g *myGripperLite) Stop(ctx context.Context, extra map[string]any) error {
 }
 
 func (g *myGripperLite) Geometries(ctx context.Context, _ map[string]any) ([]spatialmath.Geometry, error) {
-	if g.mesh {
+	if g.useMesh {
 		gif, err := g.mf.Geometries(make([]referenceframe.Input, len(g.mf.DoF())))
 		if err != nil {
 			return nil, err
@@ -290,8 +290,8 @@ type myGripper struct {
 
 	name resource.Name
 	mf   referenceframe.Model
-	// mesh is set when the model carries the shipped collision mesh rather than the boxes
-	mesh bool
+	// useMesh is set when the model carries the shipped collision mesh rather than the boxes
+	useMesh bool
 
 	arm arm.Arm
 
@@ -333,12 +333,12 @@ func newGripper(ctx context.Context, deps resource.Dependencies, config resource
 	}
 	submodel := detected.submodel
 
-	mesh := wantsMesh(config, newConf.CollisionMeshes, logger)
-	if mesh && submodel == submodelG2 {
+	useMesh := wantsMesh(config, newConf.UseCollisionMeshes, logger)
+	if useMesh && submodel == submodelG2 {
 		logger.Warn("gripper: only the G1 mesh ships, so this G2 will report G1 collision geometry; " +
-			"unset collision_meshes to get the G2 bounding boxes")
+			"unset use_collision_meshes to get the G2 bounding boxes")
 	}
-	mf, err := newGripperKinematics(ModelNameGripper, mesh, newConf.MeshDecimationRatio, func() ([]spatialmath.Geometry, error) {
+	mf, err := newGripperKinematics(ModelNameGripper, useMesh, newConf.MeshDecimationRatio, func() ([]spatialmath.Geometry, error) {
 		return standardGripperGeometries(submodel)
 	})
 	if err != nil {
@@ -348,7 +348,7 @@ func newGripper(ctx context.Context, deps resource.Dependencies, config resource
 	g := &myGripper{
 		name:     config.ResourceName(),
 		mf:       mf,
-		mesh:     mesh,
+		useMesh:  useMesh,
 		arm:      a,
 		detected: detected,
 		force:    defaultGripperForceG2,
@@ -709,7 +709,7 @@ func (g *myGripper) Stop(context.Context, map[string]any) error {
 }
 
 func (g *myGripper) Geometries(ctx context.Context, _ map[string]any) ([]spatialmath.Geometry, error) {
-	if g.mesh {
+	if g.useMesh {
 		gif, err := g.mf.Geometries(make([]referenceframe.Input, len(g.mf.DoF())))
 		if err != nil {
 			return nil, err

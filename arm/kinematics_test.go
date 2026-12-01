@@ -103,7 +103,7 @@ func modelGeometries(t *testing.T, mf referenceframe.Model) []spatialmath.Geomet
 	return gif.Geometries()
 }
 
-// With collision_meshes set each gripper reports the collision mesh the module ships, decimated,
+// With use_collision_meshes set each gripper reports the collision mesh the module ships, decimated,
 // and the mesh crosses the wire in the typed model.
 func TestGripperModelsCarryTheShippedMesh(t *testing.T) {
 
@@ -140,7 +140,7 @@ func TestGripperModelsCarryTheShippedMesh(t *testing.T) {
 	}
 }
 
-// use_urdfs made the same choice collision_meshes makes now, so a config that still sets it
+// use_urdfs made the same choice use_collision_meshes makes now, so a config that still sets it
 // gets what it asked for rather than a silent fall back to the boxes.
 func TestWantsMesh(t *testing.T) {
 	logger := logging.NewTestLogger(t)
@@ -150,15 +150,15 @@ func TestWantsMesh(t *testing.T) {
 		want  bool
 	}{
 		{"default is boxes", nil, false},
-		{"boxes", utils.AttributeMap{"collision_meshes": false}, false},
-		{"mesh", utils.AttributeMap{"collision_meshes": true}, true},
+		{"boxes", utils.AttributeMap{"use_collision_meshes": false}, false},
+		{"mesh", utils.AttributeMap{"use_collision_meshes": true}, true},
 		{"legacy use_urdfs", utils.AttributeMap{"use_urdfs": true}, true},
 		{"legacy use_urdfs off", utils.AttributeMap{"use_urdfs": false}, false},
-		{"collision_meshes wins over use_urdfs", utils.AttributeMap{"use_urdfs": true, "collision_meshes": false}, false},
+		{"use_collision_meshes wins over use_urdfs", utils.AttributeMap{"use_urdfs": true, "use_collision_meshes": false}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := resource.Config{Attributes: tc.attrs}
-			test.That(t, wantsMesh(conf, tc.attrs.Bool("collision_meshes", false), logger), test.ShouldEqual, tc.want)
+			test.That(t, wantsMesh(conf, tc.attrs.Bool("use_collision_meshes", false), logger), test.ShouldEqual, tc.want)
 		})
 	}
 }

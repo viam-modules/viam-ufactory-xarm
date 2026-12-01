@@ -90,8 +90,8 @@ func newVacuumGripper(ctx context.Context, deps resource.Dependencies, config re
 		return nil, err
 	}
 
-	mesh := wantsMesh(config, newConf.CollisionMeshes, logger)
-	mf, err := newGripperKinematics(config.Model.Name, mesh, newConf.MeshDecimationRatio, func() ([]spatialmath.Geometry, error) {
+	useMesh := wantsMesh(config, newConf.UseCollisionMeshes, logger)
+	mf, err := newGripperKinematics(config.Model.Name, useMesh, newConf.MeshDecimationRatio, func() ([]spatialmath.Geometry, error) {
 		return vacuumGripperGeometries(config.Model, newConf.VacuumLengthMM)
 	}, vacuumTube(newConf.VacuumLengthMM))
 	if err != nil {
@@ -99,12 +99,12 @@ func newVacuumGripper(ctx context.Context, deps resource.Dependencies, config re
 	}
 
 	g := &myVacuumGripper{
-		name:   config.ResourceName(),
-		conf:   newConf,
-		logger: logger,
-		model:  config.Model,
-		mf:     mf,
-		mesh:   mesh,
+		name:    config.ResourceName(),
+		conf:    newConf,
+		logger:  logger,
+		model:   config.Model,
+		mf:      mf,
+		useMesh: useMesh,
 	}
 
 	g.arm, err = arm.FromProvider(deps, newConf.Arm)
@@ -127,8 +127,8 @@ type myVacuumGripper struct {
 	conf  *GripperConfig
 	model resource.Model
 	mf    referenceframe.Model
-	// mesh is set when the model carries the shipped collision mesh rather than the boxes
-	mesh bool
+	// useMesh is set when the model carries the shipped collision mesh rather than the boxes
+	useMesh bool
 
 	arm arm.Arm
 
@@ -232,7 +232,7 @@ func (g *myVacuumGripper) Stop(context.Context, map[string]any) error {
 }
 
 func (g *myVacuumGripper) Geometries(ctx context.Context, _ map[string]any) ([]spatialmath.Geometry, error) {
-	if g.mesh {
+	if g.useMesh {
 		// the model carries the suction tube, so what the gripper reports and what the frame
 		// system plans with are the same geometries
 		gif, err := g.mf.Geometries(make([]referenceframe.Input, len(g.mf.DoF())))
@@ -251,7 +251,7 @@ var (
 )
 
 // vacuumGripperGeometries returns hand-authored housing + suction-tube
-// boxes for the vacuum gripper family. Used unless collision_meshes is set.
+// boxes for the vacuum gripper family. Used unless use_collision_meshes is set.
 func vacuumGripperGeometries(model resource.Model, vacuumLengthMM float64) ([]spatialmath.Geometry, error) {
 	var caseSize r3.Vector
 	switch model {
