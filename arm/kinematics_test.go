@@ -1,8 +1,6 @@
 package arm
 
 import (
-	"os"
-	"path/filepath"
 	"testing"
 
 	"github.com/golang/geo/r3"
@@ -194,28 +192,6 @@ func TestVacuumGripperMeshModelCarriesTheTube(t *testing.T) {
 	mf, err = newGripperKinematics(ModelNameVacuumGripper, true, nil, nil, vacuumTube(0))
 	test.That(t, err, test.ShouldBeNil)
 	test.That(t, modelGeometries(t, mf), test.ShouldHaveLength, 1)
-}
-
-// A leftover directory that lost its marker to a temp cleaner is replaced rather than left to
-// fail every start, and a second process finds the complete one.
-func TestUnpackKinematicsRecovers(t *testing.T) {
-	// unpack under a temp root, so we never touch the directory a running server reads from
-	t.Setenv("VIAM_MODULE_DATA", t.TempDir())
-	dir, err := unpackKinematics()
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, unpacked(dir), test.ShouldBeTrue)
-
-	again, err := unpackKinematics()
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, again, test.ShouldEqual, dir)
-
-	test.That(t, os.Remove(filepath.Join(dir, unpackedMarker)), test.ShouldBeNil)
-	again, err = unpackKinematics()
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, again, test.ShouldEqual, dir)
-	test.That(t, unpacked(dir), test.ShouldBeTrue)
-	_, err = os.Stat(filepath.Join(dir, "kinematics", "xarm6.json"))
-	test.That(t, err, test.ShouldBeNil)
 }
 
 func TestGripperConfigMeshDecimationRatio(t *testing.T) {

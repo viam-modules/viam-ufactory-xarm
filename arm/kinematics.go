@@ -3,14 +3,11 @@ package arm
 import (
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"hash/fnv"
-	"io/fs"
 	"math"
-	"os"
-	"path/filepath"
+	"path"
 	"strings"
-	"sync"
 
 	"github.com/golang/geo/r3"
 	commonpb "go.viam.com/api/common/v1"
@@ -18,6 +15,7 @@ import (
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/spatialmath"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -83,149 +81,79 @@ func resolveGripperKinematicsArtifact(modelName string) (kinematicsArtifact, err
 //go:embed kinematics meshes 3d_models
 var kinematicsFiles embed.FS
 
-var (
-	kinematicsDirMu   sync.Mutex
-	kinematicsDirPath string
-)
-
-// kinematicsDir unpacks the embedded files once per process, since RDK reads a model file and the
-// meshes beside it from disk. Only success is kept, and it is checked again on every call, so a
-// reconfigure after the disk fills or a cleaner takes the directory unpacks again rather than
-// failing for the life of the process.
-func kinematicsDir() (string, error) {
-	kinematicsDirMu.Lock()
-	defer kinematicsDirMu.Unlock()
-	if kinematicsDirPath == "" || !unpacked(kinematicsDirPath) {
-		dir, err := unpackKinematics()
-		if err != nil {
-			return "", err
-		}
-		kinematicsDirPath = dir
+// readKinematics reads a shipped model file as the message, with every mesh it names filled in
+// from the embedded files, since rdk's reader only takes a path on disk.
+func readKinematics(file string) (*commonpb.KinematicModel, error) {
+	name := path.Join("kinematics", file+".json")
+	data, err := kinematicsFiles.ReadFile(name)
+	if err != nil {
+		return nil, err
 	}
-	return kinematicsDirPath, nil
+	pb := &commonpb.KinematicModel{}
+	if err := protojson.Unmarshal(data, pb); err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	dir := path.Dir(name)
+	for _, link := range pb.GetLinks() {
+		for _, g := range link.GetCollision() {
+			if err := readMesh(g.GetMesh(), dir); err != nil {
+				return nil, fmt.Errorf("%s link %q: %w", name, link.GetId(), err)
+			}
+		}
+		for _, g := range link.GetVisual() {
+			if err := readMesh(g.GetMesh(), dir); err != nil {
+				return nil, fmt.Errorf("%s link %q: %w", name, link.GetId(), err)
+			}
+		}
+	}
+	for _, joint := range pb.GetJoints() {
+		if err := readMesh(joint.GetGeometry().GetMesh(), dir); err != nil {
+			return nil, fmt.Errorf("%s joint %q: %w", name, joint.GetId(), err)
+		}
+	}
+	return pb, nil
 }
 
-// unpackRoot is where the files go, the module's data directory when the server gives one,
-// since no temp cleaner touches that, and the temp directory otherwise.
-func unpackRoot() string {
-	if root := os.Getenv("VIAM_MODULE_DATA"); root != "" {
-		return root
-	}
-	return os.TempDir()
-}
-
-// unpackKinematics writes the embedded files under the unpack root, named for their content
-// and the user, so a restart reuses them, a new build gets its own and another user never finds
-// a directory it cannot read. The files are written beside the final name and renamed into
-// place, so a half written directory is never taken for a complete one by another process
-// starting at the same time, and a leftover that lost its marker to a temp cleaner is replaced.
-func unpackKinematics() (string, error) {
-	files := map[string][]byte{}
-	digest := fnv.New64a()
-	err := fs.WalkDir(kinematicsFiles, ".", func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		data, err := kinematicsFiles.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		files[p] = data
-		// a hash never fails to take bytes, and the walk is in name order so the digest is stable
-		_, _ = digest.Write([]byte(p))
-		_, _ = digest.Write(data)
+// readMesh fills in a mesh that names a file by a path relative to the model file. The content
+// type comes from the extension when the file does not give one, as rdk's reader has it.
+func readMesh(mesh *commonpb.Mesh, dir string) error {
+	if mesh == nil || len(mesh.GetMesh()) > 0 {
 		return nil
-	})
+	}
+	source := mesh.GetOriginalFileSourcePathDiagnostic()
+	if source == "" {
+		return errors.New("mesh has neither bytes nor a source path")
+	}
+	data, err := kinematicsFiles.ReadFile(path.Join(dir, source))
 	if err != nil {
-		return "", err
+		return err
 	}
-	root := unpackRoot()
-	dir := filepath.Join(root, fmt.Sprintf("viam-xarm-kinematics-%d-%016x", os.Getuid(), digest.Sum64()))
-	if unpacked(dir) {
-		return dir, nil
+	mesh.Mesh = data
+	if mesh.GetContentType() == "" {
+		mesh.ContentType = strings.TrimPrefix(path.Ext(source), ".")
 	}
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		return "", err
-	}
-	tmp, err := os.MkdirTemp(root, "viam-xarm-kinematics-")
-	if err != nil {
-		return "", err
-	}
-	keep := false
-	defer func() {
-		if !keep {
-			// we are not going to use this copy, and a leftover is harmless
-			os.RemoveAll(tmp) //nolint:errcheck,gosec
-		}
-	}()
-	for rel, data := range files {
-		target := filepath.Join(tmp, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-			return "", err
-		}
-		if err := os.WriteFile(target, data, 0o600); err != nil {
-			return "", err
-		}
-	}
-	if err := os.WriteFile(filepath.Join(tmp, unpackedMarker), nil, 0o600); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmp, dir); err == nil || unpacked(dir) {
-		return dir, nil
-	}
-	// a leftover that is not complete, so take its place
-	if err := os.RemoveAll(dir); err != nil {
-		return "", err
-	}
-	if err := os.Rename(tmp, dir); err != nil {
-		// something keeps winning the name, so this process uses its own copy
-		keep = true
-		return tmp, nil
-	}
-	return dir, nil
-}
-
-// unpackedMarker is the last file an unpack writes, so its presence says the rest is there.
-const unpackedMarker = ".complete"
-
-// unpacked reports whether dir holds a complete unpack this process can read.
-func unpacked(dir string) bool {
-	//nolint:gosec
-	_, err := os.ReadFile(filepath.Join(dir, unpackedMarker))
-	return err == nil
-}
-
-func kinematicsPath(file string) (string, error) {
-	dir, err := kinematicsDir()
-	if err != nil {
-		return "", fmt.Errorf("unpacking the kinematic model files: %w", err)
-	}
-	return filepath.Join(dir, "kinematics", file+".json"), nil
+	return nil
 }
 
 // loadKinematics reads a shipped kinematic model file as a model named for the resource, with
 // its meshes read from beside it, after applying each edit to the message in turn.
 func loadKinematics(file, resourceName string, edits ...func(*commonpb.KinematicModel) error) (*referenceframe.SimpleModel, error) {
-	path, err := kinematicsPath(file)
-	if err != nil {
-		return nil, err
-	}
-	pb, err := referenceframe.ReadKinematicModelFile(path)
+	pb, err := readKinematics(file)
 	if err != nil {
 		return nil, err
 	}
 	for _, edit := range edits {
 		if err := edit(pb); err != nil {
-			return nil, fmt.Errorf("%s: %w", path, err)
+			return nil, fmt.Errorf("%s: %w", file, err)
 		}
 	}
 	model, err := referenceframe.ModelFromProto(pb, resourceName)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+		return nil, fmt.Errorf("%s: %w", file, err)
 	}
 	sm, ok := model.(*referenceframe.SimpleModel)
 	if !ok {
-		return nil, fmt.Errorf("%s loaded as a %T, which cannot carry limits", path, model)
+		return nil, fmt.Errorf("%s loaded as a %T, which cannot carry limits", file, model)
 	}
 	return sm, nil
 }
@@ -298,7 +226,7 @@ func decimateMesh(mesh *commonpb.Mesh, ratio float64) error {
 	mesh.ContentType = "ply"
 	// the bytes no longer match the file the path names, so the path says what they are
 	if source := mesh.GetOriginalFileSourcePathDiagnostic(); source != "" {
-		mesh.OriginalFileSourcePathDiagnostic = proto.String(strings.TrimSuffix(source, filepath.Ext(source)) + ".ply")
+		mesh.OriginalFileSourcePathDiagnostic = proto.String(strings.TrimSuffix(source, path.Ext(source)) + ".ply")
 	}
 	return nil
 }

@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
-	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/golang/geo/r3"
@@ -14,6 +14,7 @@ import (
 	"go.viam.com/rdk/spatialmath"
 	"go.viam.com/rdk/utils"
 	"go.viam.com/test"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestConnectionTypeFromCmd(t *testing.T) {
@@ -439,8 +440,9 @@ func TestResolveArmKinematicsArtifact(t *testing.T) {
 	}
 }
 
-// Every artifact the tables name is built into the binary.
-func TestKinematicsArtifactsOnDisk(t *testing.T) {
+// Every artifact the tables name is built in and reads as rdk reads the same file from disk,
+// which is also where rdk's checks on a hand edited file run.
+func TestKinematicsArtifactsMatchDisk(t *testing.T) {
 	var artifacts []kinematicsArtifact
 	for _, a := range armKinematicsBase {
 		artifacts = append(artifacts, a)
@@ -452,10 +454,11 @@ func TestKinematicsArtifactsOnDisk(t *testing.T) {
 		artifacts = append(artifacts, a)
 	}
 	for _, a := range artifacts {
-		path, err := kinematicsPath(a.file)
+		got, err := readKinematics(a.file)
 		test.That(t, err, test.ShouldBeNil)
-		_, err = os.Stat(path)
+		want, err := referenceframe.ReadKinematicModelFile(filepath.Join("kinematics", a.file+".json"))
 		test.That(t, err, test.ShouldBeNil)
+		test.That(t, proto.Equal(got, want), test.ShouldBeTrue)
 	}
 }
 
