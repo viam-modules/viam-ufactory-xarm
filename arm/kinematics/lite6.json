@@ -1,0 +1,331 @@
+{
+  "name": "lite6",
+  "links": [
+    {
+      "id": "base",
+      "parent": "world",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "../meshes/lite6meshes/link_base.stl"
+          },
+          "label": "base"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "../3d_models/lite6/base.glb"
+          },
+          "label": "base"
+        }
+      ]
+    },
+    {
+      "id": "base_top",
+      "parent": "waist",
+      "pose": {
+        "translation": {
+          "z": 243.3
+        }
+      },
+      "collision": [
+        {
+          "center": {
+            "z": 243.5,
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "../meshes/lite6meshes/link1.stl"
+          },
+          "label": "base_top"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "z": 243.3,
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "../3d_models/lite6/base_top.glb"
+          },
+          "label": "base_top"
+        }
+      ]
+    },
+    {
+      "id": "upper_arm",
+      "parent": "shoulder",
+      "pose": {
+        "translation": {
+          "z": 200
+        }
+      },
+      "collision": [
+        {
+          "center": {
+            "z": 0.2,
+            "o_y": 1,
+            "theta": -180
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "../meshes/lite6meshes/link2.stl"
+          },
+          "label": "upper_arm"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "z": 200,
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "../3d_models/lite6/upper_arm.glb"
+          },
+          "label": "upper_arm"
+        }
+      ]
+    },
+    {
+      "id": "upper_forearm",
+      "parent": "elbow",
+      "pose": {
+        "translation": {
+          "x": 87
+        }
+      },
+      "collision": [
+        {
+          "center": {
+            "z": 0.4,
+            "o_y": -1,
+            "theta": 90
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "../meshes/lite6meshes/link3.stl"
+          },
+          "label": "upper_forearm"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "x": 87,
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "../3d_models/lite6/upper_forearm.glb"
+          },
+          "label": "upper_forearm"
+        }
+      ]
+    },
+    {
+      "id": "lower_forearm_filler",
+      "parent": "forearm_rot",
+      "pose": {
+        "translation": {}
+      }
+    },
+    {
+      "id": "lower_forearm",
+      "parent": "lower_forearm_filler",
+      "pose": {
+        "translation": {
+          "z": -227.6
+        }
+      },
+      "collision": [
+        {
+          "center": {
+            "z": -227.21,
+            "o_z": -1,
+            "theta": 180
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "../meshes/lite6meshes/link4.stl"
+          },
+          "label": "lower_forearm"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "z": -227.6,
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "../3d_models/lite6/lower_forearm.glb"
+          },
+          "label": "lower_forearm"
+        }
+      ]
+    },
+    {
+      "id": "wrist_link",
+      "parent": "wrist",
+      "pose": {
+        "translation": {
+          "z": -61.5
+        }
+      },
+      "collision": [
+        {
+          "center": {
+            "z": 0.39,
+            "o_y": 1,
+            "theta": -90
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "../meshes/lite6meshes/link5.stl"
+          },
+          "label": "wrist_link"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "z": -61.5,
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "../3d_models/lite6/wrist_link.glb"
+          },
+          "label": "wrist_link"
+        }
+      ]
+    },
+    {
+      "id": "gripper_mount",
+      "parent": "gripper_rot",
+      "pose": {
+        "translation": {},
+        "orientation_vector": {
+          "o_z": -1
+        }
+      },
+      "collision": [
+        {
+          "center": {
+            "z": -0.61,
+            "o_z": -1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "../meshes/lite6meshes/link6.stl"
+          },
+          "label": "gripper_mount"
+        }
+      ],
+      "visual": [
+        {
+          "center": {
+            "o_z": -1
+          },
+          "mesh": {
+            "content_type": "glb",
+            "original_file_source_path_diagnostic": "../3d_models/lite6/gripper_mount.glb"
+          },
+          "label": "gripper_mount"
+        }
+      ]
+    }
+  ],
+  "joints": [
+    {
+      "id": "waist",
+      "parent": "base",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "z": 1
+      },
+      "limits": {
+        "min": -359,
+        "max": 359
+      }
+    },
+    {
+      "id": "shoulder",
+      "parent": "base_top",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "y": 1
+      },
+      "limits": {
+        "min": -149,
+        "max": 149
+      }
+    },
+    {
+      "id": "elbow",
+      "parent": "upper_arm",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "y": -1
+      },
+      "limits": {
+        "min": -3,
+        "max": 299
+      }
+    },
+    {
+      "id": "forearm_rot",
+      "parent": "upper_forearm",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "z": -1
+      },
+      "limits": {
+        "min": -359,
+        "max": 359
+      }
+    },
+    {
+      "id": "wrist",
+      "parent": "lower_forearm",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "y": 1
+      },
+      "limits": {
+        "min": -124,
+        "max": 124
+      }
+    },
+    {
+      "id": "gripper_rot",
+      "parent": "wrist_link",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "axis": {
+        "z": -1
+      },
+      "limits": {
+        "min": -359,
+        "max": 359
+      }
+    }
+  ]
+}
