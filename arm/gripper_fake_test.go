@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net"
@@ -11,8 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"go.viam.com/rdk/components/arm"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/operation"
+	"go.viam.com/rdk/resource"
 	"go.viam.com/test"
 )
 
@@ -258,4 +261,66 @@ func awaitMove(t *testing.T, ch <-chan moveResult) moveResult {
 func shouldBeCanceled(t *testing.T, err error) {
 	t.Helper()
 	test.That(t, errors.Is(err, context.Canceled), test.ShouldBeTrue)
+}
+
+// recordingArm records the DoCommands the vacuum and Lite grippers send. The
+// vacuum seal reads as sealed once setSealed(true) is called.
+type recordingArm struct {
+	arm.Arm
+
+	mu     sync.Mutex
+	cmds   []map[string]any
+	sealed bool
+}
+
+func (a *recordingArm) DoCommand(_ context.Context, cmd map[string]any) (map[string]any, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.cmds = append(a.cmds, cmd)
+	if _, ok := cmd[getVacuumGripperStateKey]; ok {
+		return map[string]any{vacuumGripperStateKey: a.sealed}, nil
+	}
+	return map[string]any{}, nil
+}
+
+func (a *recordingArm) setSealed(sealed bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.sealed = sealed
+}
+
+// commands returns every command except the vacuum seal reads.
+func (a *recordingArm) commands() []map[string]any {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var out []map[string]any
+	for _, c := range a.cmds {
+		if _, ok := c[getVacuumGripperStateKey]; !ok {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// actions names each command that drives the hardware.
+func (a *recordingArm) actions() []string {
+	var out []string
+	for _, c := range a.commands() {
+		switch {
+		case c[grabVacuumKey] != nil:
+			out = append(out, grabVacuumKey)
+		case c[openVacuumKey] != nil:
+			out = append(out, openVacuumKey)
+		default:
+			out = append(out, fmt.Sprint(c[gripperLiteActionKey]))
+		}
+	}
+	return out
+}
+
+func isMovingAny(t *testing.T, g resource.Actuator) bool {
+	t.Helper()
+	m, err := g.IsMoving(context.Background())
+	test.That(t, err, test.ShouldBeNil)
+	return m
 }
