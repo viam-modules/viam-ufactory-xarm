@@ -2,6 +2,7 @@ package arm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -144,13 +145,121 @@ type myGripperLite struct {
 	mf       referenceframe.Model
 	useURDFs bool
 
-	arm      arm.Arm
-	isMoving atomic.Bool
+	arm       arm.Arm
+	motion    latestWins
+	commanded atomic.Int32
 
 	detected       detectedGripper
 	releasePayload func()
 
 	logger logging.Logger
+}
+
+// latestWins serializes a gripper's commands so each new one cancels every older
+// one, including those still waiting to start, and an older one can never cancel a newer one.
+type latestWins struct {
+	mu  sync.Mutex
+	seq atomic.Uint64
+	cur *pendingCmd
+	// A counter, not a bool, so a superseding move leaves no false gap in IsMoving.
+	moving atomic.Int32
+}
+
+type pendingCmd struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+// register makes a command current and returns the previous one, or nil if a
+// newer command arrived after seq was taken.
+func (l *latestWins) register(ctx context.Context, seq uint64) (context.Context, *pendingCmd, *pendingCmd) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.seq.Load() != seq {
+		return nil, nil, nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	op := &pendingCmd{cancel: cancel, done: make(chan struct{})}
+	prev := l.cur
+	l.cur = op
+	return ctx, op, prev
+}
+
+func (l *latestWins) release(op *pendingCmd) {
+	op.cancel()
+	l.mu.Lock()
+	if l.cur == op {
+		l.cur = nil
+	}
+	l.mu.Unlock()
+	close(op.done)
+}
+
+// begin makes a motion call the current command, cancelling and waiting out the
+// previous one. A call already superseded returns context.Canceled untouched.
+// IsMoving reports the call until end is called.
+func (l *latestWins) begin(ctx context.Context) (context.Context, func(), error) {
+	l.moving.Add(1)
+	ctx, op, prev := l.register(ctx, l.seq.Add(1))
+	if op == nil {
+		l.moving.Add(-1)
+		return nil, nil, context.Canceled
+	}
+	end := func() {
+		l.release(op)
+		l.moving.Add(-1)
+	}
+	if prev != nil {
+		prev.cancel()
+		select {
+		case <-prev.done:
+		case <-ctx.Done():
+			// prev may not have written its target yet, so hold the slot until it exits.
+			go func() {
+				<-prev.done
+				end()
+			}()
+			return nil, nil, ctx.Err()
+		}
+	}
+	return ctx, end, nil
+}
+
+// stop supersedes every motion call and waits for the current one to exit, even
+// if ctx ends, so Stop's own command lands after the cancelled move's last write.
+// The returned context is cancelled only if a newer command supersedes Stop.
+func (l *latestWins) stop(ctx context.Context) (context.Context, func()) {
+	ctx, op, prev := l.register(context.WithoutCancel(ctx), l.seq.Add(1))
+	if prev != nil {
+		prev.cancel()
+		<-prev.done
+	}
+	return ctx, func() { l.release(op) }
+}
+
+// Last state a binary (open/closed) gripper was commanded to.
+const (
+	commandedUnknown int32 = iota
+	commandedClosed
+	commandedOpen
+)
+
+func validatePercentOpen(percentOpen float64) error {
+	if math.IsNaN(percentOpen) || percentOpen < 0 || percentOpen > 1 {
+		return fmt.Errorf("percent_open must be between 0.0 and 1.0, got %v", percentOpen)
+	}
+	return nil
+}
+
+func commandedPercentOpen(state int32) (float64, error) {
+	switch state {
+	case commandedClosed:
+		return 0, nil
+	case commandedOpen:
+		return 1, nil
+	default:
+		return 0, errors.New("percent open is unknown until the gripper is next commanded open or closed")
+	}
 }
 
 func newGripperLite(ctx context.Context, deps resource.Dependencies, config resource.Config, logger logging.Logger) (gripper.Gripper, error) {
@@ -169,7 +278,6 @@ func newGripperLite(ctx context.Context, deps resource.Dependencies, config reso
 		mf:       mf,
 		useURDFs: newConf.UseURDFs,
 		logger:   logger,
-		isMoving: atomic.Bool{},
 	}
 
 	g.arm, err = arm.FromProvider(deps, newConf.Arm)
@@ -184,23 +292,44 @@ func newGripperLite(ctx context.Context, deps resource.Dependencies, config reso
 }
 
 func (g *myGripperLite) Grab(ctx context.Context, extra map[string]any) (bool, error) {
-	g.isMoving.Store(true)
-	defer g.isMoving.Store(false)
-	if _, err := g.arm.DoCommand(ctx, map[string]any{
-		gripperLiteActionKey: gripperLiteActionClose,
-	}); err != nil {
+	if err := g.move(ctx, gripperLiteActionClose); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
 func (g *myGripperLite) Open(ctx context.Context, extra map[string]any) error {
-	g.isMoving.Store(true)
-	defer g.isMoving.Store(false)
-	_, err := g.arm.DoCommand(ctx, map[string]any{
-		gripperLiteActionKey: gripperLiteActionOpen,
-	})
-	return err
+	return g.move(ctx, gripperLiteActionOpen)
+}
+
+// move sends a Lite gripper action, superseding any call in flight.
+func (g *myGripperLite) move(ctx context.Context, action string) error {
+	ctx, end, err := g.motion.begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer end()
+	return g.sendAction(ctx, action)
+}
+
+func (g *myGripperLite) sendAction(ctx context.Context, action string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	g.commanded.Store(commandedUnknown)
+	// Uncancelled so a supersede mid-exchange cannot reset the arm connection.
+	if _, err := g.arm.DoCommand(context.WithoutCancel(ctx), map[string]any{
+		gripperLiteActionKey: action,
+	}); err != nil {
+		return err
+	}
+	switch action {
+	case gripperLiteActionClose:
+		g.commanded.Store(commandedClosed)
+	case gripperLiteActionOpen:
+		g.commanded.Store(commandedOpen)
+	}
+	return nil
 }
 
 // IsHoldingSomething reads DIGITAL_OUT (0x0A15) via TGPIO_R16B — see the
@@ -250,15 +379,38 @@ func (g *myGripperLite) DoCommand(ctx context.Context, cmd map[string]any) (map[
 }
 
 func (g *myGripperLite) IsMoving(context.Context) (bool, error) {
-	return g.isMoving.Load(), nil
+	return g.motion.moving.Load() > 0, nil
 }
 
+// SetPercentOpen drives the Lite gripper, which is binary: below 0.5 it does
+// exactly what Grab does and from 0.5 up exactly what Open does.
+func (g *myGripperLite) SetPercentOpen(ctx context.Context, percentOpen float64, extra map[string]any) error {
+	if err := validatePercentOpen(percentOpen); err != nil {
+		return err
+	}
+	if percentOpen < 0.5 {
+		return g.move(ctx, gripperLiteActionClose)
+	}
+	return g.move(ctx, gripperLiteActionOpen)
+}
+
+// PercentOpen returns the last commanded state, 0.0 for closed and 1.0 for open,
+// not a measurement: the Lite gripper reports no jaw position. It is an error
+// before the first command and after Stop, when the jaws may be anywhere.
+func (g *myGripperLite) PercentOpen(context.Context, map[string]any) (float64, error) {
+	return commandedPercentOpen(g.commanded.Load())
+}
+
+// Properties reports that the Lite gripper supports percent-open control.
+func (g *myGripperLite) Properties(context.Context, map[string]any) (gripper.Properties, error) {
+	return gripper.Properties{PercentOpenSupported: true}, nil
+}
+
+// Stop cancels any call in flight and drives both gripper outputs low.
 func (g *myGripperLite) Stop(ctx context.Context, extra map[string]any) error {
-	defer g.isMoving.Store(false)
-	_, err := g.arm.DoCommand(ctx, map[string]any{
-		gripperLiteActionKey: gripperLiteActionStop,
-	})
-	return err
+	ctx, release := g.motion.stop(ctx)
+	defer release()
+	return g.sendAction(ctx, gripperLiteActionStop)
 }
 
 func (g *myGripperLite) Geometries(ctx context.Context, _ map[string]any) ([]spatialmath.Geometry, error) {
@@ -297,8 +449,10 @@ type myGripper struct {
 
 	arm arm.Arm
 
-	goToPositionLock sync.Mutex
-	isMoving         atomic.Bool
+	motion              latestWins
+	unsettled           atomic.Bool
+	positionModeReady   atomic.Bool
+	warnPositionCmdOnce sync.Once
 
 	detected       detectedGripper
 	releasePayload func()
@@ -393,17 +547,24 @@ func (g *myGripper) submodel() string {
 	return g.detected.submodel
 }
 
-func (g *myGripper) Grab(ctx context.Context, extra map[string]any) (bool, error) {
-	// G2 closes to 0, matching the SDK's clamp; G1 keeps its historical target of 2.
+// closedPosition is where Grab drives the jaws: 0 on a G2 (SDK clamp), 2 on a G1 (historical).
+func (g *myGripper) closedPosition() int {
 	if g.submodel() == submodelG2 {
-		status, err := g.moveG2(ctx, 0)
+		return 0
+	}
+	return 2
+}
+
+func (g *myGripper) Grab(ctx context.Context, extra map[string]any) (bool, error) {
+	if g.submodel() == submodelG2 {
+		status, err := g.moveG2(ctx, g.closedPosition())
 		if err != nil {
 			return false, err
 		}
 		return status&gripperStateMask == gripperStateDetected, nil
 	}
 
-	pos, err := g.goToPosition(ctx, 2)
+	pos, err := g.goToPosition(ctx, g.closedPosition())
 	if err != nil {
 		return false, err
 	}
@@ -419,6 +580,43 @@ func (g *myGripper) Open(ctx context.Context, extra map[string]any) error {
 
 	_, err := g.goToPosition(ctx, fullyOpenPosition)
 	return err
+}
+
+// SetPercentOpen maps 0.0 onto where Grab closes to and 1.0 onto where Open
+// opens to, and moves there the same way Open and Grab do for this generation.
+// It blocks until the move settles and is superseded by any later move or Stop.
+func (g *myGripper) SetPercentOpen(ctx context.Context, percentOpen float64, extra map[string]any) error {
+	if err := validatePercentOpen(percentOpen); err != nil {
+		return err
+	}
+	closed := g.closedPosition()
+	return g.moveTo(ctx, closed+int(math.Round(percentOpen*float64(fullyOpenPosition-closed))))
+}
+
+// moveTo moves the jaws to a raw 0..850 position the way Open and Grab do for this generation.
+func (g *myGripper) moveTo(ctx context.Context, goal int) error {
+	if g.submodel() == submodelG2 {
+		_, err := g.moveG2(ctx, goal)
+		return err
+	}
+	_, err := g.goToPosition(ctx, goal)
+	return err
+}
+
+// PercentOpen returns the measured jaw position on the SetPercentOpen scale,
+// clamped to [0, 1].
+func (g *myGripper) PercentOpen(ctx context.Context, extra map[string]any) (float64, error) {
+	pos, err := g.getPosition(ctx)
+	if err != nil {
+		return 0, err
+	}
+	closed := g.closedPosition()
+	return math.Max(0, math.Min(1, float64(pos-closed)/float64(fullyOpenPosition-closed))), nil
+}
+
+// Properties reports that the standard gripper supports percent-open control.
+func (g *myGripper) Properties(context.Context, map[string]any) (gripper.Properties, error) {
+	return gripper.Properties{PercentOpenSupported: true}, nil
 }
 
 // IsHoldingSomething reports the G2's own object-detected bit, which is
@@ -489,39 +687,34 @@ func writeForceControlBlock(ctx context.Context, x *xArm, speed, force uint16, p
 // moveG2 issues the force block-write and waits on the status register,
 // returning the status that ended the move.
 func (g *myGripper) moveG2(ctx context.Context, goal int) (uint16, error) {
-	g.goToPositionLock.Lock()
-	defer g.goToPositionLock.Unlock()
-
-	g.isMoving.Store(true)
-	defer g.isMoving.Store(false)
+	ctx, end, err := g.motion.begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer end()
 
 	x, err := g.bus()
 	if err != nil {
 		return 0, err
 	}
-
-	// Fast path: writing the goal and then waiting for a motion that never starts
-	// costs ~2s (notStartedPolls * pollInterval). If the jaws are already idle at
-	// the goal there is nothing to move, so return the current status at once. An
-	// Open on already-open jaws and a Grab on jaws already closed on nothing both
-	// take this path; a Grab on jaws holding an object does not (see atMoveG2Goal),
-	// so its object-detected status stays authoritative. The reads are best-effort:
-	// any error just falls through to the full write+wait path below.
-	if status, err := g.getStatus(ctx); err == nil {
-		if pos, err := g.getPosition(ctx); err == nil && atMoveG2Goal(status, pos, goal) {
-			return status, nil
-		}
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
-
-	if err := writeForceControlBlock(ctx, x, g.speed, g.force, uint32(goal)); err != nil { //nolint:gosec // goal is 0..850.
+	g.unsettled.Store(true)
+	// Uncancelled so a supersede mid-exchange cannot reset the shared connection.
+	if err := writeForceControlBlock(context.WithoutCancel(ctx), x, g.speed, g.force, uint32(goal)); err != nil { //nolint:gosec // goal is 0..850.
 		return 0, err
 	}
 
-	return g.waitForStatus(ctx, gripperStatusTimeout)
+	status, err := g.waitForStatus(ctx, goal, gripperStatusTimeout)
+	if err == nil {
+		g.unsettled.Store(false)
+	}
+	return status, err
 }
 
-// atMoveG2Goal reports whether the jaws are already idle at goal, letting moveG2
-// skip the force write and the waitForStatus poll. It requires the stopped state
+// atMoveG2Goal reports whether the jaws are already idle at goal, letting
+// waitForStatus finish a move that never needs to start. It requires the stopped state
 // specifically: a fault must still surface through the write path, and an
 // object-detected hold keeps the full write+wait so a re-Grab's returned status
 // stays authoritative rather than being decided from a stale read.
@@ -535,9 +728,10 @@ func atMoveG2Goal(status uint16, pos, goal int) bool {
 // to IS_STOP or IS_DETECTED. Treating the first idle reading as "done" is what
 // forced callers to sleep before IsHoldingSomething — immediately after the
 // write the gripper has not begun moving, so its status and position still
-// describe the previous pose. If motion never starts (already at the goal), the
-// SDKs give up after 20 polls and call it done; we do the same.
-func (g *myGripper) waitForStatus(ctx context.Context, timeout time.Duration) (uint16, error) {
+// describe the previous pose. If motion never starts, the move is done as soon
+// as the jaws read idle at the goal (see atMoveG2Goal); otherwise the SDKs give
+// up after 20 polls and call it done, and we do the same.
+func (g *myGripper) waitForStatus(ctx context.Context, goal int, timeout time.Duration) (uint16, error) {
 	const pollInterval = 100 * time.Millisecond
 	const notStartedPolls = 20
 
@@ -546,12 +740,13 @@ func (g *myGripper) waitForStatus(ctx context.Context, timeout time.Duration) (u
 	deadline := time.Now().Add(timeout)
 	var status uint16
 
+	busCtx := context.WithoutCancel(ctx)
 	for time.Now().Before(deadline) {
 		if !utils.SelectContextOrWait(ctx, pollInterval) {
 			return status, ctx.Err()
 		}
 		var err error
-		if status, err = g.getStatus(ctx); err != nil {
+		if status, err = g.getStatus(busCtx); err != nil {
 			return status, err
 		}
 		switch status & gripperStateMask {
@@ -561,6 +756,9 @@ func (g *myGripper) waitForStatus(ctx context.Context, timeout time.Duration) (u
 			started = true
 		default: // gripperStateStop or gripperStateDetected
 			if started {
+				return status, nil
+			}
+			if pos, err := g.getPosition(busCtx); err == nil && atMoveG2Goal(status, pos, goal) {
 				return status, nil
 			}
 			notStarted++
@@ -591,21 +789,43 @@ func (g *myGripper) getStatus(ctx context.Context) (uint16, error) {
 	return w[0], nil
 }
 
+// goToPosition issues a plain Fn700 position move and polls until the jaws reach goal or stall.
 func (g *myGripper) goToPosition(ctx context.Context, goal int) (int, error) {
-	g.goToPositionLock.Lock()
-	defer g.goToPositionLock.Unlock()
+	ctx, end, err := g.motion.begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer end()
 
-	g.isMoving.Store(true)
-	defer g.isMoving.Store(false)
+	pos, err := g.goToPositionOp(ctx, goal)
+	if err == nil {
+		g.unsettled.Store(false)
+	} else if ctx.Err() == nil {
+		g.positionModeReady.Store(false)
+	}
+	return pos, err
+}
 
+func (g *myGripper) goToPositionOp(ctx context.Context, goal int) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	x, err := g.bus()
 	if err != nil {
 		return 0, err
 	}
-	if err := x.setupGripper(ctx); err != nil {
+	busCtx := context.WithoutCancel(ctx)
+	if !g.positionModeReady.Load() || x.gripperControlMode.Load() {
+		if err := x.setupGripper(busCtx); err != nil {
+			return 0, err
+		}
+		g.positionModeReady.Store(true)
+	}
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if err := x.setGripperPosition(ctx, uint32(goal)); err != nil { //nolint:gosec // goal is 0..850.
+	g.unsettled.Store(true)
+	if err := x.setGripperPosition(busCtx, uint32(goal)); err != nil { //nolint:gosec // goal is 0..850.
 		return 0, err
 	}
 
@@ -616,9 +836,11 @@ func (g *myGripper) goToPosition(ctx context.Context, goal int) (int, error) {
 	pollInterval := 30
 
 	for {
-		time.Sleep(time.Duration(pollInterval) * time.Millisecond)
+		if !utils.SelectContextOrWait(ctx, time.Duration(pollInterval)*time.Millisecond) {
+			return 0, ctx.Err()
+		}
 
-		pos, err := g.getPosition(ctx)
+		pos, err := g.getPosition(busCtx)
 		if err != nil {
 			return 0, err
 		}
@@ -666,25 +888,36 @@ func (g *myGripper) Close(ctx context.Context) error {
 	return g.Stop(ctx, nil)
 }
 
+// positionCmdDeprecated returns the deprecation notice for key, logging it once per instance.
+func (g *myGripper) positionCmdDeprecated(key string) string {
+	msg := fmt.Sprintf("DoCommand %q is deprecated and will be removed in a future release; "+
+		"use the gripper API's SetPercentOpen and GetPercentOpen instead", key)
+	g.warnPositionCmdOnce.Do(func() { g.logger.Warn(msg) })
+	return msg
+}
+
+// DoCommand handles the gripper's extra commands. The "get" and "set" commands
+// are deprecated and will be removed in a future release; use SetPercentOpen and
+// PercentOpen instead.
 func (g *myGripper) DoCommand(ctx context.Context, cmd map[string]any) (map[string]any, error) {
 	if cmd["get"] == true {
+		deprecated := g.positionCmdDeprecated("get")
 		pos, err := g.getPosition(ctx)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"pos": pos}, nil
+		return map[string]any{"pos": pos, "deprecated": deprecated}, nil
 	}
 	if posF, ok := cmd["set"].(float64); ok {
-		pos := int(posF)
-		_, err := g.goToPosition(ctx, pos)
+		deprecated := g.positionCmdDeprecated("set")
+		if err := g.moveTo(ctx, int(posF)); err != nil {
+			return nil, err
+		}
+		pos, err := g.getPosition(ctx)
 		if err != nil {
 			return nil, err
 		}
-		pos, err = g.getPosition(ctx)
-		if err != nil {
-			return nil, err
-		}
-		return map[string]interface{}{"position": pos}, nil
+		return map[string]interface{}{"position": pos, "deprecated": deprecated}, nil
 	}
 	if _, ok := cmd[setGripperSpeedKey]; ok {
 		return g.arm.DoCommand(ctx, cmd)
@@ -693,20 +926,71 @@ func (g *myGripper) DoCommand(ctx context.Context, cmd map[string]any) (map[stri
 		return g.arm.DoCommand(ctx, cmd)
 	}
 	if _, ok := cmd[grabWithTorqueKey]; ok {
-		g.isMoving.Store(true)
-		defer g.isMoving.Store(false)
+		g.motion.moving.Add(1)
+		defer g.motion.moving.Add(-1)
 		return g.arm.DoCommand(ctx, cmd)
 	}
 	return map[string]any{}, nil
 }
 
-func (g *myGripper) IsMoving(context.Context) (bool, error) {
-	return g.isMoving.Load(), nil
+// IsMoving is true while a move is in flight and, on a G2, while the gripper's
+// own status register reports motion.
+func (g *myGripper) IsMoving(ctx context.Context) (bool, error) {
+	if g.motion.moving.Load() > 0 {
+		return true, nil
+	}
+	if g.submodel() != submodelG2 {
+		return false, nil
+	}
+	status, err := g.getStatus(ctx)
+	if err != nil {
+		return false, err
+	}
+	return status&gripperStateMask == gripperStateMotion, nil
 }
 
-func (g *myGripper) Stop(context.Context, map[string]any) error {
-	// TODO(erh): fix me
+// Stop cancels any in-flight move and, unless the gripper is idle and settled,
+// commands the current position as the target, since the protocol has no stop command.
+func (g *myGripper) Stop(ctx context.Context, _ map[string]any) error {
+	wasMoving, err := g.IsMoving(ctx)
+	if err != nil {
+		g.logger.Debugf("gripper status read failed during Stop: %v", err)
+	}
+	ctx, release := g.motion.stop(ctx)
+	defer release()
+	if !wasMoving && !g.unsettled.Load() {
+		return nil
+	}
+	if err := g.holdPosition(ctx); err != nil {
+		return err
+	}
+	g.unsettled.Store(false)
 	return nil
+}
+
+// holdPosition retargets the jaws to where they are now.
+func (g *myGripper) holdPosition(ctx context.Context) error {
+	x, err := g.bus()
+	if err != nil {
+		return err
+	}
+	busCtx := context.WithoutCancel(ctx)
+	pos, err := g.getPosition(busCtx)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	target := uint32(max(pos, 0)) //nolint:gosec // clamped non-negative.
+	if g.submodel() == submodelG2 {
+		return writeForceControlBlock(busCtx, x, g.speed, g.force, target)
+	}
+	if err := x.setupGripper(busCtx); err != nil {
+		g.positionModeReady.Store(false)
+		return err
+	}
+	return x.setGripperPosition(busCtx, target)
 }
 
 func (g *myGripper) Geometries(ctx context.Context, _ map[string]any) ([]spatialmath.Geometry, error) {

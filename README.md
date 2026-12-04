@@ -343,6 +343,8 @@ The generation is detected at startup by probing for force control: the module r
 
 On a G2 the module uses the force block-write for `Grab`/`Open` and reads the gripper's own object-detected bit for `IsHoldingSomething`
 
+`SetPercentOpen`, `GetPercentOpen` and `GetProperties` are supported on both generations (`percent_open_supported` is `true`). `0.0` is where `Grab` closes to and `1.0` is where `Open` opens to (raw position 840), and `SetPercentOpen` moves the same way `Open` and `Grab` do for the detected generation. Each move blocks until the jaws settle, and any later move cancels it, so `SetPercentOpen` can be streamed at a fixed rate. `Stop` cancels the move in flight and holds the jaws where they are; the gripper has no stop command, so this commands the current position as the new target. `IsMoving` is `true` while a move is in flight and, on a G2, while the gripper reports motion.
+
 ```json
 {
   "arm": "my-xarm",
@@ -361,6 +363,9 @@ On a G2 the module uses the force block-write for `Grab`/`Open` and reads the gr
 | `mesh_decimation_ratio` | float64 | Optional | Only applies when `use_urdfs` is `true`. Simplification ratio in `(0, 1]` for the gripper mesh; `0` keeps it at full fidelity, `0.5` reduces it to 50% of its original triangle count. |
 
 ### DoCommand
+
+> [!NOTE]
+> `get` and `set` are deprecated and will be removed in a future release: use `GetPercentOpen` and `SetPercentOpen`. They keep working, run through the same code as those methods, and log a warning the first time either is used. On a G2, `set` now moves with the force-limited block write that `Open` and `Grab` use (honouring `gripper_force`), rather than a plain position move. Every `get` and `set` response also carries a `deprecated` field with the same notice.
 
 ```go
 // Get current position (0–850)
@@ -392,6 +397,8 @@ gripperComponent.DoCommand(context.Background(), map[string]interface{}{
 ## Gripper Lite
 
 Two-finger gripper for the Lite 6.
+
+The gripper is binary: two digital outputs drive it fully open or closed, with no position control. `SetPercentOpen` below `0.5` does exactly what `Grab` does, and from `0.5` up exactly what `Open` does. `GetPercentOpen` returns the last commanded state (`0.0` closed, `1.0` open), not a measurement, since the gripper reports no jaw position; it returns an error before the first command and after `Stop`. A new `SetPercentOpen`, `Open` or `Grab` cancels the call in flight. `Stop` cancels it and drives both outputs low.
 
 ```json
 {
@@ -426,6 +433,8 @@ resp, _ := gripperLiteComponent.DoCommand(ctx, map[string]interface{}{"gripper_l
 
 For use with the standard xArm vacuum gripper. Both wiring interfaces are supported: the older **plug-in** connection (arm drives TGPIO outputs 0/1) and the newer **contact** connection (TGPIO outputs 3/4). The interface is auto-detected from the arm model — xArm850 and xArm ≥1305 default to `contact`, other arms default to `plugin` — and can be overridden with `connection_type`.
 
+The vacuum is binary (on or off), with no strength control. `SetPercentOpen` below `0.5` does exactly what `Grab` does, turning suction on and waiting for the seal, and from `0.5` up exactly what `Open` does, turning suction off. `GetPercentOpen` returns the last commanded state (`0.0` suction on, `1.0` off), not a measurement; it returns an error before the first command. A new `SetPercentOpen`, `Open` or `Grab` cancels the call in flight. `Stop` cancels it and leaves the suction as it is, so a held part is not dropped.
+
 ```json
 {
   "arm": "my-xarm",
@@ -445,7 +454,7 @@ For use with the standard xArm vacuum gripper. Both wiring interfaces are suppor
 
 ## Vacuum Gripper Lite
 
-Vacuum gripper for the Lite 6. This model always uses the plug-in connection and ignores `connection_type`.
+Vacuum gripper for the Lite 6. This model always uses the plug-in connection and ignores `connection_type`. `SetPercentOpen`, `GetPercentOpen` and `Stop` behave as on `vacuum_gripper`.
 
 ```json
 {
