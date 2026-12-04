@@ -395,7 +395,57 @@ func TestGripperPositionDoCommandDeprecationWarnsOnce(t *testing.T) {
 		_, err = g.DoCommand(context.Background(), map[string]any{"set": 400.0})
 		test.That(t, err, test.ShouldBeNil)
 	}
-	test.That(t, logs.FilterMessageSnippet("deprecated").Len(), test.ShouldEqual, 1)
+	warnings := logs.FilterMessageSnippet("deprecated")
+	test.That(t, warnings.Len(), test.ShouldEqual, 1)
+	msg := warnings.All()[0].Message
+	test.That(t, msg, test.ShouldContainSubstring, `"get"`)
+	test.That(t, msg, test.ShouldContainSubstring, "will be removed in a future release")
+	test.That(t, msg, test.ShouldContainSubstring, "SetPercentOpen and GetPercentOpen")
+}
+
+func TestGripperSetDoCommandMatchesSetPercentOpen(t *testing.T) {
+	for _, submodel := range []string{submodelG1, submodelG2} {
+		for _, p := range []float64{0, 0.5, 1} {
+			t.Run(fmt.Sprintf("%s/%v", submodel, p), func(t *testing.T) {
+				viaAPI := newFakeGripperBus(t, 300, 5000)
+				g := newTestGripper(t, viaAPI, submodel)
+				test.That(t, g.SetPercentOpen(context.Background(), p, nil), test.ShouldBeNil)
+
+				viaCmd := newFakeGripperBus(t, 300, 5000)
+				gc := newTestGripper(t, viaCmd, submodel)
+				closed := gc.closedPosition()
+				native := closed + int(math.Round(p*float64(fullyOpenPosition-closed)))
+				resp, err := gc.DoCommand(context.Background(), map[string]any{"set": float64(native)})
+				test.That(t, err, test.ShouldBeNil)
+				test.That(t, resp["position"], test.ShouldEqual, native)
+
+				test.That(t, viaCmd.writes, test.ShouldResemble, viaAPI.writes)
+
+				get, err := gc.DoCommand(context.Background(), map[string]any{"get": true})
+				test.That(t, err, test.ShouldBeNil)
+				percent, err := gc.PercentOpen(context.Background(), nil)
+				test.That(t, err, test.ShouldBeNil)
+				test.That(t, percent, test.ShouldAlmostEqual, float64(get["pos"].(int)-closed)/float64(fullyOpenPosition-closed))
+				test.That(t, percent, test.ShouldAlmostEqual, p, 0.002)
+			})
+		}
+	}
+}
+
+func TestGripperSetDoCommandAboveOpen(t *testing.T) {
+	for _, submodel := range []string{submodelG1, submodelG2} {
+		t.Run(submodel, func(t *testing.T) {
+			bus := newFakeGripperBus(t, 300, 5000)
+			g := newTestGripper(t, bus, submodel)
+			resp, err := g.DoCommand(context.Background(), map[string]any{"set": 850.0})
+			test.That(t, err, test.ShouldBeNil)
+			test.That(t, resp["position"], test.ShouldEqual, 850)
+			test.That(t, bus.targets(), test.ShouldResemble, []int{850})
+			percent, err := g.PercentOpen(context.Background(), nil)
+			test.That(t, err, test.ShouldBeNil)
+			test.That(t, percent, test.ShouldEqual, 1.0)
+		})
+	}
 }
 
 func newTestGripperLite(t *testing.T) (*myGripperLite, *recordingArm) {
