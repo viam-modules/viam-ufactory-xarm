@@ -141,7 +141,10 @@ type myVacuumGripper struct {
 }
 
 func (g *myVacuumGripper) Grab(ctx context.Context, extra map[string]any) (bool, error) {
-	ctx, end := g.motion.begin(ctx)
+	ctx, end, err := g.motion.begin(ctx)
+	if err != nil {
+		return false, err
+	}
 	defer end()
 	return g.grab(ctx)
 }
@@ -175,7 +178,10 @@ func (g *myVacuumGripper) grab(ctx context.Context) (bool, error) {
 const defaultVacuumSealTimeout = 100 * time.Millisecond
 
 func (g *myVacuumGripper) Open(ctx context.Context, extra map[string]any) error {
-	ctx, end := g.motion.begin(ctx)
+	ctx, end, err := g.motion.begin(ctx)
+	if err != nil {
+		return err
+	}
 	defer end()
 	return g.setSuction(ctx, false)
 }
@@ -240,7 +246,10 @@ func (g *myVacuumGripper) SetPercentOpen(ctx context.Context, percentOpen float6
 	if err := validatePercentOpen(percentOpen); err != nil {
 		return err
 	}
-	ctx, end := g.motion.begin(ctx)
+	ctx, end, err := g.motion.begin(ctx)
+	if err != nil {
+		return err
+	}
 	defer end()
 	if percentOpen < 0.5 {
 		_, err := g.grab(ctx)
@@ -262,7 +271,7 @@ func (g *myVacuumGripper) Properties(context.Context, map[string]any) (gripper.P
 
 // Stop cancels any call in flight and leaves the vacuum as it is, so a held part is not dropped.
 func (g *myVacuumGripper) Stop(ctx context.Context, _ map[string]any) error {
-	_, release := g.motion.acquire(ctx)
+	_, release := g.motion.stop(ctx)
 	release()
 	return nil
 }

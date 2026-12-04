@@ -156,42 +156,85 @@ type myGripperLite struct {
 }
 
 // latestWins serializes a gripper's commands so each new one cancels every older
-// one, including those still waiting to start, and the newest always runs.
+// one, including those still waiting to start, and an older one can never cancel a newer one.
 type latestWins struct {
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	done   chan struct{}
+	mu  sync.Mutex
+	seq atomic.Uint64
+	cur *pendingCmd
 	// A counter, not a bool, so a superseding move leaves no false gap in IsMoving.
 	moving atomic.Int32
 }
 
-// acquire cancels the previous command, waits for it to exit, and returns a
-// context that a newer command cancels. Callers must check it before writing.
-func (l *latestWins) acquire(ctx context.Context) (context.Context, func()) {
-	opCtx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	l.mu.Lock()
-	prevCancel, prevDone := l.cancel, l.done
-	l.cancel, l.done = cancel, done
-	l.mu.Unlock()
-	if prevCancel != nil {
-		prevCancel()
-		<-prevDone
-	}
-	return opCtx, func() {
-		cancel()
-		close(done)
-	}
+type pendingCmd struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
-// begin is acquire for a motion command, which IsMoving reports until end is called.
-func (l *latestWins) begin(ctx context.Context) (context.Context, func()) {
+// register makes a command current and returns the previous one, or nil if a
+// newer command arrived after seq was taken.
+func (l *latestWins) register(ctx context.Context, seq uint64) (context.Context, *pendingCmd, *pendingCmd) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.seq.Load() != seq {
+		return nil, nil, nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	op := &pendingCmd{cancel: cancel, done: make(chan struct{})}
+	prev := l.cur
+	l.cur = op
+	return ctx, op, prev
+}
+
+func (l *latestWins) release(op *pendingCmd) {
+	op.cancel()
+	l.mu.Lock()
+	if l.cur == op {
+		l.cur = nil
+	}
+	l.mu.Unlock()
+	close(op.done)
+}
+
+// begin makes a motion call the current command, cancelling and waiting out the
+// previous one. A call already superseded returns context.Canceled untouched.
+// IsMoving reports the call until end is called.
+func (l *latestWins) begin(ctx context.Context) (context.Context, func(), error) {
 	l.moving.Add(1)
-	ctx, release := l.acquire(ctx)
-	return ctx, func() {
-		release()
+	ctx, op, prev := l.register(ctx, l.seq.Add(1))
+	if op == nil {
+		l.moving.Add(-1)
+		return nil, nil, context.Canceled
+	}
+	end := func() {
+		l.release(op)
 		l.moving.Add(-1)
 	}
+	if prev != nil {
+		prev.cancel()
+		select {
+		case <-prev.done:
+		case <-ctx.Done():
+			// prev may not have written its target yet, so hold the slot until it exits.
+			go func() {
+				<-prev.done
+				end()
+			}()
+			return nil, nil, ctx.Err()
+		}
+	}
+	return ctx, end, nil
+}
+
+// stop supersedes every motion call and waits for the current one to exit, even
+// if ctx ends, so Stop's own command lands after the cancelled move's last write.
+// The returned context is cancelled only if a newer command supersedes Stop.
+func (l *latestWins) stop(ctx context.Context) (context.Context, func()) {
+	ctx, op, prev := l.register(context.WithoutCancel(ctx), l.seq.Add(1))
+	if prev != nil {
+		prev.cancel()
+		<-prev.done
+	}
+	return ctx, func() { l.release(op) }
 }
 
 // Last state a binary (open/closed) gripper was commanded to.
@@ -261,7 +304,10 @@ func (g *myGripperLite) Open(ctx context.Context, extra map[string]any) error {
 
 // move sends a Lite gripper action, superseding any call in flight.
 func (g *myGripperLite) move(ctx context.Context, action string) error {
-	ctx, end := g.motion.begin(ctx)
+	ctx, end, err := g.motion.begin(ctx)
+	if err != nil {
+		return err
+	}
 	defer end()
 	return g.sendAction(ctx, action)
 }
@@ -362,7 +408,7 @@ func (g *myGripperLite) Properties(context.Context, map[string]any) (gripper.Pro
 
 // Stop cancels any call in flight and drives both gripper outputs low.
 func (g *myGripperLite) Stop(ctx context.Context, extra map[string]any) error {
-	ctx, release := g.motion.acquire(ctx)
+	ctx, release := g.motion.stop(ctx)
 	defer release()
 	return g.sendAction(ctx, gripperLiteActionStop)
 }
@@ -641,7 +687,10 @@ func writeForceControlBlock(ctx context.Context, x *xArm, speed, force uint16, p
 // moveG2 issues the force block-write and waits on the status register,
 // returning the status that ended the move.
 func (g *myGripper) moveG2(ctx context.Context, goal int) (uint16, error) {
-	ctx, end := g.motion.begin(ctx)
+	ctx, end, err := g.motion.begin(ctx)
+	if err != nil {
+		return 0, err
+	}
 	defer end()
 
 	x, err := g.bus()
@@ -742,7 +791,10 @@ func (g *myGripper) getStatus(ctx context.Context) (uint16, error) {
 
 // goToPosition issues a plain Fn700 position move and polls until the jaws reach goal or stall.
 func (g *myGripper) goToPosition(ctx context.Context, goal int) (int, error) {
-	ctx, end := g.motion.begin(ctx)
+	ctx, end, err := g.motion.begin(ctx)
+	if err != nil {
+		return 0, err
+	}
 	defer end()
 
 	pos, err := g.goToPositionOp(ctx, goal)
@@ -904,7 +956,7 @@ func (g *myGripper) Stop(ctx context.Context, _ map[string]any) error {
 	if err != nil {
 		g.logger.Debugf("gripper status read failed during Stop: %v", err)
 	}
-	ctx, release := g.motion.acquire(ctx)
+	ctx, release := g.motion.stop(ctx)
 	defer release()
 	if !wasMoving && !g.unsettled.Load() {
 		return nil

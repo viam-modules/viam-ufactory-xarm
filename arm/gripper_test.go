@@ -538,16 +538,16 @@ func TestGripperLiteSetPercentOpenStreaming(t *testing.T) {
 }
 
 // registered waits until a command newer than the one owning prev has entered the guard.
-func registered(t *testing.T, l *latestWins, prev chan struct{}) chan struct{} {
+func registered(t *testing.T, l *latestWins, prev *pendingCmd) *pendingCmd {
 	t.Helper()
-	var done chan struct{}
+	var cur *pendingCmd
 	waitFor(t, "command to enter the guard", func() bool {
 		l.mu.Lock()
 		defer l.mu.Unlock()
-		done = l.done
-		return done != prev
+		cur = l.cur
+		return cur != nil && cur != prev
 	})
-	return done
+	return cur
 }
 
 func TestGripperOlderWaiterNeverOverwritesNewer(t *testing.T) {
@@ -576,7 +576,7 @@ func TestGripperBurstLastEnteredWins(t *testing.T) {
 	bus := newFakeGripperBus(t, 0, 5000)
 	g := newTestGripper(t, bus, submodelG1)
 	results := make([]<-chan moveResult, calls)
-	var prev chan struct{}
+	var prev *pendingCmd
 	for i := range calls {
 		results[i] = startMove(func() error { return g.SetPercentOpen(context.Background(), float64(i)/calls, nil) })
 		prev = registered(t, &g.motion, prev)
@@ -650,5 +650,62 @@ func TestGripperBurstBehindHeldMoveLastEnteredWins(t *testing.T) {
 	}
 	test.That(t, awaitMove(t, results[calls-1]).err, test.ShouldBeNil)
 	test.That(t, bus.targets(), test.ShouldResemble, []int{fullyOpenPosition, 2 + int(math.Round(float64(calls-1)/calls*838))})
+	test.That(t, isMoving(t, g), test.ShouldBeFalse)
+}
+
+func TestGripperWaiterGivesUpWithoutReleasingSlotEarly(t *testing.T) {
+	bus := newFakeGripperBus(t, 0, 5000)
+	g := newTestGripper(t, bus, submodelG1)
+	gated, release := bus.holdTargetWrites()
+
+	a := startMove(func() error { return g.SetPercentOpen(context.Background(), 1, nil) })
+	<-gated
+	opA := registered(t, &g.motion, nil)
+	ctxB, cancelB := context.WithCancel(context.Background())
+	b := startMove(func() error { return g.SetPercentOpen(ctxB, 0, nil) })
+	opB := registered(t, &g.motion, opA)
+	cancelB()
+	rb := awaitMove(t, b)
+	shouldBeCanceled(t, rb.err)
+	test.That(t, isMoving(t, g), test.ShouldBeTrue)
+
+	c := startMove(func() error { return g.SetPercentOpen(context.Background(), 0.5, nil) })
+	registered(t, &g.motion, opB)
+	release()
+
+	shouldBeCanceled(t, awaitMove(t, a).err)
+	test.That(t, awaitMove(t, c).err, test.ShouldBeNil)
+	test.That(t, bus.targets(), test.ShouldResemble, []int{fullyOpenPosition, 421})
+	waitFor(t, "IsMoving to clear", func() bool { return !isMoving(t, g) })
+}
+
+func TestGripperStopAfterSupersededWaiterWritesNothingStale(t *testing.T) {
+	bus := newFakeGripperBus(t, 300, 5000)
+	g := newTestGripper(t, bus, submodelG1)
+	gated, release := bus.holdTargetWrites()
+
+	a := startMove(func() error { return g.SetPercentOpen(context.Background(), 1, nil) })
+	<-gated
+	opA := registered(t, &g.motion, nil)
+	b := startMove(func() error { return g.SetPercentOpen(context.Background(), 0, nil) })
+	registered(t, &g.motion, opA)
+	stopped := make(chan error, 1)
+	go func() { stopped <- g.Stop(context.Background(), nil) }()
+	waitFor(t, "Stop to supersede B", func() bool {
+		select {
+		case r := <-b:
+			shouldBeCanceled(t, r.err)
+			return true
+		default:
+			return false
+		}
+	})
+	release()
+	shouldBeCanceled(t, awaitMove(t, a).err)
+	test.That(t, <-stopped, test.ShouldBeNil)
+	targets := bus.targets()
+	test.That(t, targets, test.ShouldHaveLength, 2)
+	test.That(t, targets[0], test.ShouldEqual, fullyOpenPosition)
+	test.That(t, targets[1], test.ShouldBeGreaterThanOrEqualTo, 300)
 	test.That(t, isMoving(t, g), test.ShouldBeFalse)
 }
