@@ -627,3 +627,28 @@ type forwardingArm struct {
 func (a *forwardingArm) DoCommand(context.Context, map[string]any) (map[string]any, error) {
 	return map[string]any{"ok": true}, nil
 }
+
+func TestGripperBurstBehindHeldMoveLastEnteredWins(t *testing.T) {
+	const calls = 50
+	bus := newFakeGripperBus(t, 0, 5000)
+	g := newTestGripper(t, bus, submodelG1)
+	gated, release := bus.holdTargetWrites()
+
+	held := startMove(func() error { return g.SetPercentOpen(context.Background(), 1, nil) })
+	<-gated
+	prev := registered(t, &g.motion, nil)
+	results := make([]<-chan moveResult, calls)
+	for i := range calls {
+		results[i] = startMove(func() error { return g.SetPercentOpen(context.Background(), float64(i)/calls, nil) })
+		prev = registered(t, &g.motion, prev)
+	}
+	release()
+
+	shouldBeCanceled(t, awaitMove(t, held).err)
+	for i := range calls - 1 {
+		shouldBeCanceled(t, awaitMove(t, results[i]).err)
+	}
+	test.That(t, awaitMove(t, results[calls-1]).err, test.ShouldBeNil)
+	test.That(t, bus.targets(), test.ShouldResemble, []int{fullyOpenPosition, 2 + int(math.Round(float64(calls-1)/calls*838))})
+	test.That(t, isMoving(t, g), test.ShouldBeFalse)
+}
