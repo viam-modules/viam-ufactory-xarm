@@ -223,23 +223,23 @@ func (g *myVacuumGripper) DoCommand(ctx context.Context, cmd map[string]any) (ma
 	return map[string]any{}, nil
 }
 
-// SetPercentOpen is not implemented, so viam-server falls back to Open and Grab.
+func (g *myVacuumGripper) IsMoving(context.Context) (bool, error) {
+	return g.isMoving.Load(), nil
+}
+
+// SetPercentOpen is unsupported: a vacuum gripper has no jaws.
 func (g *myVacuumGripper) SetPercentOpen(context.Context, float64, map[string]any) error {
 	return rdkgrpc.UnimplementedError
 }
 
-// PercentOpen is not implemented.
+// PercentOpen is unsupported: a vacuum gripper has no jaws.
 func (g *myVacuumGripper) PercentOpen(context.Context, map[string]any) (float64, error) {
 	return 0, rdkgrpc.UnimplementedError
 }
 
-// Properties says the gripper moves between open and closed only.
+// Properties reports that a vacuum gripper does not support percent-open control.
 func (g *myVacuumGripper) Properties(context.Context, map[string]any) (gripper.Properties, error) {
-	return gripper.Properties{}, nil
-}
-
-func (g *myVacuumGripper) IsMoving(context.Context) (bool, error) {
-	return g.isMoving.Load(), nil
+	return gripper.Properties{PercentOpenSupported: false}, nil
 }
 
 func (g *myVacuumGripper) Stop(context.Context, map[string]any) error {
