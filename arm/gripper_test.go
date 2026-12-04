@@ -5,13 +5,14 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"go.viam.com/rdk/components/gripper"
-	rgrpc "go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
+	"go.viam.com/rdk/operation"
 	"go.viam.com/test"
 )
 
@@ -320,11 +321,8 @@ func TestGripperSetPercentOpenRange(t *testing.T) {
 }
 
 func TestGripperProperties(t *testing.T) {
-	props, err := (&myGripper{}).Properties(context.Background(), nil)
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, props.PercentOpenSupported, test.ShouldBeTrue)
-
 	for name, g := range map[string]gripper.Gripper{
+		ModelNameGripper:           &myGripper{},
 		ModelNameGripperLite:       &myGripperLite{},
 		ModelNameVacuumGripper:     &myVacuumGripper{},
 		ModelNameVacuumGripperLite: &myVacuumGripper{},
@@ -332,10 +330,7 @@ func TestGripperProperties(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			props, err := g.Properties(context.Background(), nil)
 			test.That(t, err, test.ShouldBeNil)
-			test.That(t, props.PercentOpenSupported, test.ShouldBeFalse)
-			test.That(t, rgrpc.IsUnimplementedError(g.SetPercentOpen(context.Background(), 0.5, nil)), test.ShouldBeTrue)
-			_, err = g.PercentOpen(context.Background(), nil)
-			test.That(t, rgrpc.IsUnimplementedError(err), test.ShouldBeTrue)
+			test.That(t, props.PercentOpenSupported, test.ShouldBeTrue)
 		})
 	}
 }
@@ -401,4 +396,93 @@ func TestGripperPositionDoCommandDeprecationWarnsOnce(t *testing.T) {
 		test.That(t, err, test.ShouldBeNil)
 	}
 	test.That(t, logs.FilterMessageSnippet("deprecated").Len(), test.ShouldEqual, 1)
+}
+
+func newTestGripperLite(t *testing.T) (*myGripperLite, *recordingArm) {
+	t.Helper()
+	a := &recordingArm{}
+	return &myGripperLite{arm: a, opMgr: operation.NewSingleOperationManager(), logger: logging.NewTestLogger(t)}, a
+}
+
+func TestGripperLitePercentOpenMatchesGrabAndOpen(t *testing.T) {
+	ctx := context.Background()
+	grabbed, grabArm := newTestGripperLite(t)
+	_, err := grabbed.Grab(ctx, nil)
+	test.That(t, err, test.ShouldBeNil)
+	opened, openArm := newTestGripperLite(t)
+	test.That(t, opened.Open(ctx, nil), test.ShouldBeNil)
+
+	for _, tc := range []struct {
+		percent float64
+		want    map[string]any
+	}{
+		{0, grabArm.commands()[0]},
+		{0.49, grabArm.commands()[0]},
+		{0.5, openArm.commands()[0]},
+		{1, openArm.commands()[0]},
+	} {
+		g, a := newTestGripperLite(t)
+		test.That(t, g.SetPercentOpen(ctx, tc.percent, nil), test.ShouldBeNil)
+		test.That(t, a.commands(), test.ShouldResemble, []map[string]any{tc.want})
+	}
+}
+
+func TestGripperLitePercentOpenReadbackAndStop(t *testing.T) {
+	ctx := context.Background()
+	g, a := newTestGripperLite(t)
+	_, err := g.PercentOpen(ctx, nil)
+	test.That(t, err, test.ShouldNotBeNil)
+
+	test.That(t, g.SetPercentOpen(ctx, 0.2, nil), test.ShouldBeNil)
+	got, err := g.PercentOpen(ctx, nil)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, got, test.ShouldEqual, 0.0)
+
+	test.That(t, g.SetPercentOpen(ctx, 0.7, nil), test.ShouldBeNil)
+	got, err = g.PercentOpen(ctx, nil)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, got, test.ShouldEqual, 1.0)
+
+	test.That(t, g.Stop(ctx, nil), test.ShouldBeNil)
+	test.That(t, a.actions(), test.ShouldResemble, []string{gripperLiteActionClose, gripperLiteActionOpen, gripperLiteActionStop})
+	_, err = g.PercentOpen(ctx, nil)
+	test.That(t, err, test.ShouldNotBeNil)
+	test.That(t, isMovingAny(t, g), test.ShouldBeFalse)
+}
+
+func TestGripperLiteSetPercentOpenRange(t *testing.T) {
+	g, a := newTestGripperLite(t)
+	for _, p := range []float64{math.NaN(), -0.01, 1.01} {
+		test.That(t, g.SetPercentOpen(context.Background(), p, nil), test.ShouldNotBeNil)
+	}
+	test.That(t, a.commands(), test.ShouldBeEmpty)
+}
+
+func TestGripperLiteSetPercentOpenStreaming(t *testing.T) {
+	const calls = 300
+	g, a := newTestGripperLite(t)
+	baseline := runtime.NumGoroutine()
+	errs := make([]error, calls)
+	var wg sync.WaitGroup
+	for i := range calls {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs[i] = g.SetPercentOpen(context.Background(), float64(i%2), nil)
+		}()
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			shouldBeCanceled(t, err)
+		}
+	}
+	test.That(t, g.SetPercentOpen(context.Background(), 1, nil), test.ShouldBeNil)
+	actions := a.actions()
+	test.That(t, actions[len(actions)-1], test.ShouldEqual, gripperLiteActionOpen)
+	got, err := g.PercentOpen(context.Background(), nil)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, got, test.ShouldEqual, 1.0)
+	test.That(t, isMovingAny(t, g), test.ShouldBeFalse)
+	waitFor(t, "goroutines to exit", func() bool { return runtime.NumGoroutine() <= baseline })
 }

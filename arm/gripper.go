@@ -2,6 +2,7 @@ package arm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -11,7 +12,6 @@ import (
 	"github.com/golang/geo/r3"
 	"go.viam.com/rdk/components/arm"
 	"go.viam.com/rdk/components/gripper"
-	"go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/operation"
 	"go.viam.com/rdk/referenceframe"
@@ -146,13 +146,40 @@ type myGripperLite struct {
 	mf       referenceframe.Model
 	useURDFs bool
 
-	arm      arm.Arm
-	isMoving atomic.Bool
+	arm       arm.Arm
+	opMgr     *operation.SingleOperationManager
+	moving    atomic.Int32
+	commanded atomic.Int32
 
 	detected       detectedGripper
 	releasePayload func()
 
 	logger logging.Logger
+}
+
+// Last state a binary (open/closed) gripper was commanded to.
+const (
+	commandedUnknown int32 = iota
+	commandedClosed
+	commandedOpen
+)
+
+func validatePercentOpen(percentOpen float64) error {
+	if math.IsNaN(percentOpen) || percentOpen < 0 || percentOpen > 1 {
+		return fmt.Errorf("percent_open must be between 0.0 and 1.0, got %v", percentOpen)
+	}
+	return nil
+}
+
+func commandedPercentOpen(state int32) (float64, error) {
+	switch state {
+	case commandedClosed:
+		return 0, nil
+	case commandedOpen:
+		return 1, nil
+	default:
+		return 0, errors.New("percent open is unknown until the gripper is next commanded open or closed")
+	}
 }
 
 func newGripperLite(ctx context.Context, deps resource.Dependencies, config resource.Config, logger logging.Logger) (gripper.Gripper, error) {
@@ -171,7 +198,7 @@ func newGripperLite(ctx context.Context, deps resource.Dependencies, config reso
 		mf:       mf,
 		useURDFs: newConf.UseURDFs,
 		logger:   logger,
-		isMoving: atomic.Bool{},
+		opMgr:    operation.NewSingleOperationManager(),
 	}
 
 	g.arm, err = arm.FromProvider(deps, newConf.Arm)
@@ -186,23 +213,43 @@ func newGripperLite(ctx context.Context, deps resource.Dependencies, config reso
 }
 
 func (g *myGripperLite) Grab(ctx context.Context, extra map[string]any) (bool, error) {
-	g.isMoving.Store(true)
-	defer g.isMoving.Store(false)
-	if _, err := g.arm.DoCommand(ctx, map[string]any{
-		gripperLiteActionKey: gripperLiteActionClose,
-	}); err != nil {
+	if err := g.move(ctx, gripperLiteActionClose); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
 func (g *myGripperLite) Open(ctx context.Context, extra map[string]any) error {
-	g.isMoving.Store(true)
-	defer g.isMoving.Store(false)
-	_, err := g.arm.DoCommand(ctx, map[string]any{
-		gripperLiteActionKey: gripperLiteActionOpen,
-	})
-	return err
+	return g.move(ctx, gripperLiteActionOpen)
+}
+
+// move sends a Lite gripper action, superseding any call in flight.
+func (g *myGripperLite) move(ctx context.Context, action string) error {
+	g.moving.Add(1)
+	defer g.moving.Add(-1)
+	ctx, done := g.opMgr.New(ctx)
+	defer done()
+	return g.sendAction(ctx, action)
+}
+
+func (g *myGripperLite) sendAction(ctx context.Context, action string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	g.commanded.Store(commandedUnknown)
+	// Uncancelled so a supersede mid-exchange cannot reset the arm connection.
+	if _, err := g.arm.DoCommand(context.WithoutCancel(ctx), map[string]any{
+		gripperLiteActionKey: action,
+	}); err != nil {
+		return err
+	}
+	switch action {
+	case gripperLiteActionClose:
+		g.commanded.Store(commandedClosed)
+	case gripperLiteActionOpen:
+		g.commanded.Store(commandedOpen)
+	}
+	return nil
 }
 
 // IsHoldingSomething reads DIGITAL_OUT (0x0A15) via TGPIO_R16B — see the
@@ -252,31 +299,38 @@ func (g *myGripperLite) DoCommand(ctx context.Context, cmd map[string]any) (map[
 }
 
 func (g *myGripperLite) IsMoving(context.Context) (bool, error) {
-	return g.isMoving.Load(), nil
+	return g.moving.Load() > 0, nil
 }
 
-// SetPercentOpen is unsupported: the Lite gripper is driven open or closed by
-// two digital outputs and has no position control.
-func (g *myGripperLite) SetPercentOpen(context.Context, float64, map[string]any) error {
-	return grpc.UnimplementedError
+// SetPercentOpen drives the Lite gripper, which is binary: below 0.5 it does
+// exactly what Grab does and from 0.5 up exactly what Open does.
+func (g *myGripperLite) SetPercentOpen(ctx context.Context, percentOpen float64, extra map[string]any) error {
+	if err := validatePercentOpen(percentOpen); err != nil {
+		return err
+	}
+	if percentOpen < 0.5 {
+		return g.move(ctx, gripperLiteActionClose)
+	}
+	return g.move(ctx, gripperLiteActionOpen)
 }
 
-// PercentOpen is unsupported: the Lite gripper reports no jaw position.
+// PercentOpen returns the last commanded state, 0.0 for closed and 1.0 for open,
+// not a measurement: the Lite gripper reports no jaw position. It is an error
+// before the first command and after Stop, when the jaws may be anywhere.
 func (g *myGripperLite) PercentOpen(context.Context, map[string]any) (float64, error) {
-	return 0, grpc.UnimplementedError
+	return commandedPercentOpen(g.commanded.Load())
 }
 
-// Properties reports that the Lite gripper does not support percent-open control.
+// Properties reports that the Lite gripper supports percent-open control.
 func (g *myGripperLite) Properties(context.Context, map[string]any) (gripper.Properties, error) {
-	return gripper.Properties{PercentOpenSupported: false}, nil
+	return gripper.Properties{PercentOpenSupported: true}, nil
 }
 
+// Stop cancels any call in flight and drives both gripper outputs low.
 func (g *myGripperLite) Stop(ctx context.Context, extra map[string]any) error {
-	defer g.isMoving.Store(false)
-	_, err := g.arm.DoCommand(ctx, map[string]any{
-		gripperLiteActionKey: gripperLiteActionStop,
-	})
-	return err
+	ctx, done := g.opMgr.New(ctx)
+	defer done()
+	return g.sendAction(ctx, gripperLiteActionStop)
 }
 
 func (g *myGripperLite) Geometries(ctx context.Context, _ map[string]any) ([]spatialmath.Geometry, error) {
@@ -455,8 +509,8 @@ func (g *myGripper) Open(ctx context.Context, extra map[string]any) error {
 // opens to, and moves there the same way Open and Grab do for this generation.
 // It blocks until the move settles and is superseded by any later move or Stop.
 func (g *myGripper) SetPercentOpen(ctx context.Context, percentOpen float64, extra map[string]any) error {
-	if math.IsNaN(percentOpen) || percentOpen < 0 || percentOpen > 1 {
-		return fmt.Errorf("percent_open must be between 0.0 and 1.0, got %v", percentOpen)
+	if err := validatePercentOpen(percentOpen); err != nil {
+		return err
 	}
 	closed := g.closedPosition()
 	goal := closed + int(math.Round(percentOpen*float64(fullyOpenPosition-closed)))
