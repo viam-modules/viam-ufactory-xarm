@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"go.viam.com/rdk/logging"
-	"go.viam.com/rdk/operation"
 	"go.viam.com/test"
 )
 
@@ -43,7 +42,6 @@ func newTestVacuumGripper(t *testing.T, sealTimeoutMS int) (*myVacuumGripper, *r
 	return &myVacuumGripper{
 		arm:      a,
 		conf:     &GripperConfig{VacuumSealTimeoutMS: sealTimeoutMS},
-		opMgr:    operation.NewSingleOperationManager(),
 		connType: connectionPlugin,
 		logger:   logging.NewTestLogger(t),
 	}, a
@@ -155,6 +153,6 @@ func TestVacuumGripperSetPercentOpenStreaming(t *testing.T) {
 		test.That(t, action, test.ShouldEqual, grabVacuumKey)
 	}
 	test.That(t, isMovingAny(t, g), test.ShouldBeFalse)
-	test.That(t, g.opMgr.OpRunning(), test.ShouldBeFalse)
+	test.That(t, g.motion.moving.Load(), test.ShouldEqual, 0)
 	waitFor(t, "goroutines to exit", func() bool { return runtime.NumGoroutine() <= baseline })
 }

@@ -13,7 +13,6 @@ import (
 	"go.viam.com/rdk/components/arm"
 	"go.viam.com/rdk/components/gripper"
 	"go.viam.com/rdk/logging"
-	"go.viam.com/rdk/operation"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/spatialmath"
@@ -147,14 +146,52 @@ type myGripperLite struct {
 	useURDFs bool
 
 	arm       arm.Arm
-	opMgr     *operation.SingleOperationManager
-	moving    atomic.Int32
+	motion    latestWins
 	commanded atomic.Int32
 
 	detected       detectedGripper
 	releasePayload func()
 
 	logger logging.Logger
+}
+
+// latestWins serializes a gripper's commands so each new one cancels every older
+// one, including those still waiting to start, and the newest always runs.
+type latestWins struct {
+	mu     sync.Mutex
+	cancel context.CancelFunc
+	done   chan struct{}
+	// A counter, not a bool, so a superseding move leaves no false gap in IsMoving.
+	moving atomic.Int32
+}
+
+// acquire cancels the previous command, waits for it to exit, and returns a
+// context that a newer command cancels. Callers must check it before writing.
+func (l *latestWins) acquire(ctx context.Context) (context.Context, func()) {
+	opCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	l.mu.Lock()
+	prevCancel, prevDone := l.cancel, l.done
+	l.cancel, l.done = cancel, done
+	l.mu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+		<-prevDone
+	}
+	return opCtx, func() {
+		cancel()
+		close(done)
+	}
+}
+
+// begin is acquire for a motion command, which IsMoving reports until end is called.
+func (l *latestWins) begin(ctx context.Context) (context.Context, func()) {
+	l.moving.Add(1)
+	ctx, release := l.acquire(ctx)
+	return ctx, func() {
+		release()
+		l.moving.Add(-1)
+	}
 }
 
 // Last state a binary (open/closed) gripper was commanded to.
@@ -198,7 +235,6 @@ func newGripperLite(ctx context.Context, deps resource.Dependencies, config reso
 		mf:       mf,
 		useURDFs: newConf.UseURDFs,
 		logger:   logger,
-		opMgr:    operation.NewSingleOperationManager(),
 	}
 
 	g.arm, err = arm.FromProvider(deps, newConf.Arm)
@@ -225,10 +261,8 @@ func (g *myGripperLite) Open(ctx context.Context, extra map[string]any) error {
 
 // move sends a Lite gripper action, superseding any call in flight.
 func (g *myGripperLite) move(ctx context.Context, action string) error {
-	g.moving.Add(1)
-	defer g.moving.Add(-1)
-	ctx, done := g.opMgr.New(ctx)
-	defer done()
+	ctx, end := g.motion.begin(ctx)
+	defer end()
 	return g.sendAction(ctx, action)
 }
 
@@ -299,7 +333,7 @@ func (g *myGripperLite) DoCommand(ctx context.Context, cmd map[string]any) (map[
 }
 
 func (g *myGripperLite) IsMoving(context.Context) (bool, error) {
-	return g.moving.Load() > 0, nil
+	return g.motion.moving.Load() > 0, nil
 }
 
 // SetPercentOpen drives the Lite gripper, which is binary: below 0.5 it does
@@ -328,8 +362,8 @@ func (g *myGripperLite) Properties(context.Context, map[string]any) (gripper.Pro
 
 // Stop cancels any call in flight and drives both gripper outputs low.
 func (g *myGripperLite) Stop(ctx context.Context, extra map[string]any) error {
-	ctx, done := g.opMgr.New(ctx)
-	defer done()
+	ctx, release := g.motion.acquire(ctx)
+	defer release()
 	return g.sendAction(ctx, gripperLiteActionStop)
 }
 
@@ -369,9 +403,7 @@ type myGripper struct {
 
 	arm arm.Arm
 
-	opMgr *operation.SingleOperationManager
-	// A counter, not a bool, so a superseding move leaves no false gap in IsMoving.
-	moving              atomic.Int32
+	motion              latestWins
 	unsettled           atomic.Bool
 	positionModeReady   atomic.Bool
 	warnPositionCmdOnce sync.Once
@@ -427,7 +459,6 @@ func newGripper(ctx context.Context, deps resource.Dependencies, config resource
 		mf:       mf,
 		useURDFs: newConf.UseURDFs,
 		arm:      a,
-		opMgr:    operation.NewSingleOperationManager(),
 		detected: detected,
 		force:    defaultGripperForceG2,
 		logger:   logger,
@@ -610,10 +641,8 @@ func writeForceControlBlock(ctx context.Context, x *xArm, speed, force uint16, p
 // moveG2 issues the force block-write and waits on the status register,
 // returning the status that ended the move.
 func (g *myGripper) moveG2(ctx context.Context, goal int) (uint16, error) {
-	g.moving.Add(1)
-	defer g.moving.Add(-1)
-	ctx, done := g.opMgr.New(ctx)
-	defer done()
+	ctx, end := g.motion.begin(ctx)
+	defer end()
 
 	x, err := g.bus()
 	if err != nil {
@@ -713,10 +742,8 @@ func (g *myGripper) getStatus(ctx context.Context) (uint16, error) {
 
 // goToPosition issues a plain Fn700 position move and polls until the jaws reach goal or stall.
 func (g *myGripper) goToPosition(ctx context.Context, goal int) (int, error) {
-	g.moving.Add(1)
-	defer g.moving.Add(-1)
-	ctx, done := g.opMgr.New(ctx)
-	defer done()
+	ctx, end := g.motion.begin(ctx)
+	defer end()
 
 	pos, err := g.goToPositionOp(ctx, goal)
 	if err == nil {
@@ -728,6 +755,9 @@ func (g *myGripper) goToPosition(ctx context.Context, goal int) (int, error) {
 }
 
 func (g *myGripper) goToPositionOp(ctx context.Context, goal int) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	x, err := g.bus()
 	if err != nil {
 		return 0, err
@@ -843,8 +873,8 @@ func (g *myGripper) DoCommand(ctx context.Context, cmd map[string]any) (map[stri
 		return g.arm.DoCommand(ctx, cmd)
 	}
 	if _, ok := cmd[grabWithTorqueKey]; ok {
-		g.moving.Add(1)
-		defer g.moving.Add(-1)
+		g.motion.moving.Add(1)
+		defer g.motion.moving.Add(-1)
 		return g.arm.DoCommand(ctx, cmd)
 	}
 	return map[string]any{}, nil
@@ -853,7 +883,7 @@ func (g *myGripper) DoCommand(ctx context.Context, cmd map[string]any) (map[stri
 // IsMoving is true while a move is in flight and, on a G2, while the gripper's
 // own status register reports motion.
 func (g *myGripper) IsMoving(ctx context.Context) (bool, error) {
-	if g.moving.Load() > 0 {
+	if g.motion.moving.Load() > 0 {
 		return true, nil
 	}
 	if g.submodel() != submodelG2 {
@@ -873,8 +903,8 @@ func (g *myGripper) Stop(ctx context.Context, _ map[string]any) error {
 	if err != nil {
 		g.logger.Debugf("gripper status read failed during Stop: %v", err)
 	}
-	ctx, done := g.opMgr.New(ctx)
-	defer done()
+	ctx, release := g.motion.acquire(ctx)
+	defer release()
 	if !wasMoving && !g.unsettled.Load() {
 		return nil
 	}

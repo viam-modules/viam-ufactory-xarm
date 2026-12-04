@@ -14,7 +14,6 @@ import (
 
 	"go.viam.com/rdk/components/arm"
 	"go.viam.com/rdk/logging"
-	"go.viam.com/rdk/operation"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/test"
 )
@@ -38,6 +37,8 @@ type fakeGripperBus struct {
 	lastTick time.Time
 	writes   []gripperWrite
 	conns    []net.Conn
+	gate     chan struct{} // while set, target writes block until it is closed
+	gated    chan struct{} // receives once per target write that hit the gate
 	wg       sync.WaitGroup
 }
 
@@ -88,6 +89,14 @@ func (f *fakeGripperBus) serve(c net.Conn) {
 		params := make([]byte, int(binary.BigEndian.Uint16(hdr[4:6]))-1)
 		if _, err := io.ReadFull(c, params); err != nil {
 			return
+		}
+		f.mu.Lock()
+		gate, gated := f.gate, f.gated
+		f.mu.Unlock()
+		if gate != nil && hdr[6] == regMap["GripperControl"] && len(params) >= 5 && params[2] == 0x10 &&
+			binary.BigEndian.Uint16(params[3:5]) == gripperTargetPosReg {
+			gated <- struct{}{}
+			<-gate
 		}
 		resp := f.handle(hdr[6], params)
 		out := make([]byte, 0, 7+len(resp))
@@ -158,6 +167,20 @@ func (f *fakeGripperBus) handle(reg byte, p []byte) []byte {
 	return resp
 }
 
+// holdTargetWrites makes target writes block until the returned release is called.
+func (f *fakeGripperBus) holdTargetWrites() (gated <-chan struct{}, release func()) {
+	gate, hit := make(chan struct{}), make(chan struct{}, 16)
+	f.mu.Lock()
+	f.gate, f.gated = gate, hit
+	f.mu.Unlock()
+	return hit, func() {
+		f.mu.Lock()
+		f.gate = nil
+		f.mu.Unlock()
+		close(gate)
+	}
+}
+
 func (f *fakeGripperBus) position() float64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -200,7 +223,6 @@ func newTestGripper(t *testing.T, bus *fakeGripperBus, submodel string) *myGripp
 	})
 	return &myGripper{
 		arm:      x,
-		opMgr:    operation.NewSingleOperationManager(),
 		detected: detectedGripper{kind: gripperKindStandard, submodel: submodel},
 		speed:    defaultGripperSpeedG2,
 		force:    defaultGripperForceG2,
