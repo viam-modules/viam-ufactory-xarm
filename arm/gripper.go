@@ -513,7 +513,11 @@ func (g *myGripper) SetPercentOpen(ctx context.Context, percentOpen float64, ext
 		return err
 	}
 	closed := g.closedPosition()
-	goal := closed + int(math.Round(percentOpen*float64(fullyOpenPosition-closed)))
+	return g.moveTo(ctx, closed+int(math.Round(percentOpen*float64(fullyOpenPosition-closed))))
+}
+
+// moveTo moves the jaws to a raw 0..850 position the way Open and Grab do for this generation.
+func (g *myGripper) moveTo(ctx context.Context, goal int) error {
 	if g.submodel() == submodelG2 {
 		_, err := g.moveG2(ctx, goal)
 		return err
@@ -802,15 +806,19 @@ func (g *myGripper) Close(ctx context.Context) error {
 	return g.Stop(ctx, nil)
 }
 
-func (g *myGripper) warnPositionCmdDeprecated() {
+func (g *myGripper) warnPositionCmdDeprecated(key string) {
 	g.warnPositionCmdOnce.Do(func() {
-		g.logger.Warn(`gripper DoCommand "get" and "set" are deprecated; use GetPercentOpen and SetPercentOpen instead`)
+		g.logger.Warnf("DoCommand %q is deprecated and will be removed in a future release; "+
+			"use the gripper API's SetPercentOpen and GetPercentOpen instead", key)
 	})
 }
 
+// DoCommand handles the gripper's extra commands. The "get" and "set" commands
+// are deprecated and will be removed in a future release; use SetPercentOpen and
+// PercentOpen instead.
 func (g *myGripper) DoCommand(ctx context.Context, cmd map[string]any) (map[string]any, error) {
 	if cmd["get"] == true {
-		g.warnPositionCmdDeprecated()
+		g.warnPositionCmdDeprecated("get")
 		pos, err := g.getPosition(ctx)
 		if err != nil {
 			return nil, err
@@ -818,13 +826,11 @@ func (g *myGripper) DoCommand(ctx context.Context, cmd map[string]any) (map[stri
 		return map[string]any{"pos": pos}, nil
 	}
 	if posF, ok := cmd["set"].(float64); ok {
-		g.warnPositionCmdDeprecated()
-		pos := int(posF)
-		_, err := g.goToPosition(ctx, pos)
-		if err != nil {
+		g.warnPositionCmdDeprecated("set")
+		if err := g.moveTo(ctx, int(posF)); err != nil {
 			return nil, err
 		}
-		pos, err = g.getPosition(ctx)
+		pos, err := g.getPosition(ctx)
 		if err != nil {
 			return nil, err
 		}
