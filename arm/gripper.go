@@ -836,11 +836,12 @@ func (g *myGripper) Close(ctx context.Context) error {
 	return g.Stop(ctx, nil)
 }
 
-func (g *myGripper) warnPositionCmdDeprecated(key string) {
-	g.warnPositionCmdOnce.Do(func() {
-		g.logger.Warnf("DoCommand %q is deprecated and will be removed in a future release; "+
-			"use the gripper API's SetPercentOpen and GetPercentOpen instead", key)
-	})
+// positionCmdDeprecated returns the deprecation notice for key, logging it once per instance.
+func (g *myGripper) positionCmdDeprecated(key string) string {
+	msg := fmt.Sprintf("DoCommand %q is deprecated and will be removed in a future release; "+
+		"use the gripper API's SetPercentOpen and GetPercentOpen instead", key)
+	g.warnPositionCmdOnce.Do(func() { g.logger.Warn(msg) })
+	return msg
 }
 
 // DoCommand handles the gripper's extra commands. The "get" and "set" commands
@@ -848,15 +849,15 @@ func (g *myGripper) warnPositionCmdDeprecated(key string) {
 // PercentOpen instead.
 func (g *myGripper) DoCommand(ctx context.Context, cmd map[string]any) (map[string]any, error) {
 	if cmd["get"] == true {
-		g.warnPositionCmdDeprecated("get")
+		deprecated := g.positionCmdDeprecated("get")
 		pos, err := g.getPosition(ctx)
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"pos": pos}, nil
+		return map[string]any{"pos": pos, "deprecated": deprecated}, nil
 	}
 	if posF, ok := cmd["set"].(float64); ok {
-		g.warnPositionCmdDeprecated("set")
+		deprecated := g.positionCmdDeprecated("set")
 		if err := g.moveTo(ctx, int(posF)); err != nil {
 			return nil, err
 		}
@@ -864,7 +865,7 @@ func (g *myGripper) DoCommand(ctx context.Context, cmd map[string]any) (map[stri
 		if err != nil {
 			return nil, err
 		}
-		return map[string]interface{}{"position": pos}, nil
+		return map[string]interface{}{"position": pos, "deprecated": deprecated}, nil
 	}
 	if _, ok := cmd[setGripperSpeedKey]; ok {
 		return g.arm.DoCommand(ctx, cmd)

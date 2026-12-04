@@ -365,7 +365,7 @@ On a G2 the module uses the force block-write for `Grab`/`Open` and reads the gr
 ### DoCommand
 
 > [!NOTE]
-> `get` and `set` are deprecated and will be removed in a future release: use `GetPercentOpen` and `SetPercentOpen`. They keep working, run through the same code as those methods, and log a warning the first time either is used. On a G2, `set` now moves with the force-limited block write that `Open` and `Grab` use (honouring `gripper_force`), rather than a plain position move.
+> `get` and `set` are deprecated and will be removed in a future release: use `GetPercentOpen` and `SetPercentOpen`. They keep working, run through the same code as those methods, and log a warning the first time either is used. On a G2, `set` now moves with the force-limited block write that `Open` and `Grab` use (honouring `gripper_force`), rather than a plain position move. Every `get` and `set` response also carries a `deprecated` field with the same notice.
 
 ```go
 // Get current position (0–850)
