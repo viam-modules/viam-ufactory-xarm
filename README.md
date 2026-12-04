@@ -343,6 +343,8 @@ The generation is detected at startup by probing for force control: the module r
 
 On a G2 the module uses the force block-write for `Grab`/`Open` and reads the gripper's own object-detected bit for `IsHoldingSomething`
 
+`SetPercentOpen`, `GetPercentOpen` and `GetProperties` are supported on both generations (`percent_open_supported` is `true`). `0.0` is where `Grab` closes to and `1.0` is where `Open` opens to (raw position 840), and `SetPercentOpen` moves the same way `Open` and `Grab` do for the detected generation. Each move blocks until the jaws settle, and any later move cancels it, so `SetPercentOpen` can be streamed at a fixed rate. `Stop` cancels the move in flight and holds the jaws where they are; the gripper has no stop command, so this commands the current position as the new target. `IsMoving` is `true` while a move is in flight and, on a G2, while the gripper reports motion.
+
 ```json
 {
   "arm": "my-xarm",
@@ -361,6 +363,9 @@ On a G2 the module uses the force block-write for `Grab`/`Open` and reads the gr
 | `mesh_decimation_ratio` | float64 | Optional | Only applies when `use_urdfs` is `true`. Simplification ratio in `(0, 1]` for the gripper mesh; `0` keeps it at full fidelity, `0.5` reduces it to 50% of its original triangle count. |
 
 ### DoCommand
+
+> [!NOTE]
+> `get` and `set` are deprecated: use `GetPercentOpen` and `SetPercentOpen`. They keep working, and log a warning the first time either is used.
 
 ```go
 // Get current position (0–850)
@@ -391,7 +396,7 @@ gripperComponent.DoCommand(context.Background(), map[string]interface{}{
 
 ## Gripper Lite
 
-Two-finger gripper for the Lite 6.
+Two-finger gripper for the Lite 6. It is driven fully open or closed and has no position control, so `GetProperties` reports `percent_open_supported` as `false` and `SetPercentOpen`/`GetPercentOpen` return unimplemented; `SetPercentOpen` calls through the Viam API fall back to `Grab` below `0.5` and `Open` otherwise.
 
 ```json
 {
@@ -426,6 +431,8 @@ resp, _ := gripperLiteComponent.DoCommand(ctx, map[string]interface{}{"gripper_l
 
 For use with the standard xArm vacuum gripper. Both wiring interfaces are supported: the older **plug-in** connection (arm drives TGPIO outputs 0/1) and the newer **contact** connection (TGPIO outputs 3/4). The interface is auto-detected from the arm model — xArm850 and xArm ≥1305 default to `contact`, other arms default to `plugin` — and can be overridden with `connection_type`.
 
+It has no jaws, so `GetProperties` reports `percent_open_supported` as `false` and `SetPercentOpen`/`GetPercentOpen` return unimplemented.
+
 ```json
 {
   "arm": "my-xarm",
@@ -445,7 +452,7 @@ For use with the standard xArm vacuum gripper. Both wiring interfaces are suppor
 
 ## Vacuum Gripper Lite
 
-Vacuum gripper for the Lite 6. This model always uses the plug-in connection and ignores `connection_type`.
+Vacuum gripper for the Lite 6. This model always uses the plug-in connection and ignores `connection_type`. Like `vacuum_gripper`, it does not support `SetPercentOpen`/`GetPercentOpen`.
 
 ```json
 {

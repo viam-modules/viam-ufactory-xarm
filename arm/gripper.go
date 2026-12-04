@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/golang/geo/r3"
 	"go.viam.com/rdk/components/arm"
 	"go.viam.com/rdk/components/gripper"
+	"go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/operation"
 	"go.viam.com/rdk/referenceframe"
@@ -253,6 +255,22 @@ func (g *myGripperLite) IsMoving(context.Context) (bool, error) {
 	return g.isMoving.Load(), nil
 }
 
+// SetPercentOpen is unsupported: the Lite gripper is driven open or closed by
+// two digital outputs and has no position control.
+func (g *myGripperLite) SetPercentOpen(context.Context, float64, map[string]any) error {
+	return grpc.UnimplementedError
+}
+
+// PercentOpen is unsupported: the Lite gripper reports no jaw position.
+func (g *myGripperLite) PercentOpen(context.Context, map[string]any) (float64, error) {
+	return 0, grpc.UnimplementedError
+}
+
+// Properties reports that the Lite gripper does not support percent-open control.
+func (g *myGripperLite) Properties(context.Context, map[string]any) (gripper.Properties, error) {
+	return gripper.Properties{PercentOpenSupported: false}, nil
+}
+
 func (g *myGripperLite) Stop(ctx context.Context, extra map[string]any) error {
 	defer g.isMoving.Store(false)
 	_, err := g.arm.DoCommand(ctx, map[string]any{
@@ -299,9 +317,10 @@ type myGripper struct {
 
 	opMgr *operation.SingleOperationManager
 	// A counter, not a bool, so a superseding move leaves no false gap in IsMoving.
-	moving            atomic.Int32
-	unsettled         atomic.Bool
-	positionModeReady atomic.Bool
+	moving              atomic.Int32
+	unsettled           atomic.Bool
+	positionModeReady   atomic.Bool
+	warnPositionCmdOnce sync.Once
 
 	detected       detectedGripper
 	releasePayload func()
@@ -397,17 +416,24 @@ func (g *myGripper) submodel() string {
 	return g.detected.submodel
 }
 
-func (g *myGripper) Grab(ctx context.Context, extra map[string]any) (bool, error) {
-	// G2 closes to 0, matching the SDK's clamp; G1 keeps its historical target of 2.
+// closedPosition is where Grab drives the jaws: 0 on a G2 (SDK clamp), 2 on a G1 (historical).
+func (g *myGripper) closedPosition() int {
 	if g.submodel() == submodelG2 {
-		status, err := g.moveG2(ctx, 0)
+		return 0
+	}
+	return 2
+}
+
+func (g *myGripper) Grab(ctx context.Context, extra map[string]any) (bool, error) {
+	if g.submodel() == submodelG2 {
+		status, err := g.moveG2(ctx, g.closedPosition())
 		if err != nil {
 			return false, err
 		}
 		return status&gripperStateMask == gripperStateDetected, nil
 	}
 
-	pos, err := g.goToPosition(ctx, 2)
+	pos, err := g.goToPosition(ctx, g.closedPosition())
 	if err != nil {
 		return false, err
 	}
@@ -423,6 +449,39 @@ func (g *myGripper) Open(ctx context.Context, extra map[string]any) error {
 
 	_, err := g.goToPosition(ctx, fullyOpenPosition)
 	return err
+}
+
+// SetPercentOpen maps 0.0 onto where Grab closes to and 1.0 onto where Open
+// opens to, and moves there the same way Open and Grab do for this generation.
+// It blocks until the move settles and is superseded by any later move or Stop.
+func (g *myGripper) SetPercentOpen(ctx context.Context, percentOpen float64, extra map[string]any) error {
+	if math.IsNaN(percentOpen) || percentOpen < 0 || percentOpen > 1 {
+		return fmt.Errorf("percent_open must be between 0.0 and 1.0, got %v", percentOpen)
+	}
+	closed := g.closedPosition()
+	goal := closed + int(math.Round(percentOpen*float64(fullyOpenPosition-closed)))
+	if g.submodel() == submodelG2 {
+		_, err := g.moveG2(ctx, goal)
+		return err
+	}
+	_, err := g.goToPosition(ctx, goal)
+	return err
+}
+
+// PercentOpen returns the measured jaw position on the SetPercentOpen scale,
+// clamped to [0, 1].
+func (g *myGripper) PercentOpen(ctx context.Context, extra map[string]any) (float64, error) {
+	pos, err := g.getPosition(ctx)
+	if err != nil {
+		return 0, err
+	}
+	closed := g.closedPosition()
+	return math.Max(0, math.Min(1, float64(pos-closed)/float64(fullyOpenPosition-closed))), nil
+}
+
+// Properties reports that the standard gripper supports percent-open control.
+func (g *myGripper) Properties(context.Context, map[string]any) (gripper.Properties, error) {
+	return gripper.Properties{PercentOpenSupported: true}, nil
 }
 
 // IsHoldingSomething reports the G2's own object-detected bit, which is
@@ -689,8 +748,15 @@ func (g *myGripper) Close(ctx context.Context) error {
 	return g.Stop(ctx, nil)
 }
 
+func (g *myGripper) warnPositionCmdDeprecated() {
+	g.warnPositionCmdOnce.Do(func() {
+		g.logger.Warn(`gripper DoCommand "get" and "set" are deprecated; use GetPercentOpen and SetPercentOpen instead`)
+	})
+}
+
 func (g *myGripper) DoCommand(ctx context.Context, cmd map[string]any) (map[string]any, error) {
 	if cmd["get"] == true {
+		g.warnPositionCmdDeprecated()
 		pos, err := g.getPosition(ctx)
 		if err != nil {
 			return nil, err
@@ -698,6 +764,7 @@ func (g *myGripper) DoCommand(ctx context.Context, cmd map[string]any) (map[stri
 		return map[string]any{"pos": pos}, nil
 	}
 	if posF, ok := cmd["set"].(float64); ok {
+		g.warnPositionCmdDeprecated()
 		pos := int(posF)
 		_, err := g.goToPosition(ctx, pos)
 		if err != nil {

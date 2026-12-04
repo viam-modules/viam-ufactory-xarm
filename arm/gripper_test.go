@@ -2,10 +2,16 @@ package arm
 
 import (
 	"context"
+	"fmt"
+	"math"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"go.viam.com/rdk/components/gripper"
+	rgrpc "go.viam.com/rdk/grpc"
+	"go.viam.com/rdk/logging"
 	"go.viam.com/test"
 )
 
@@ -243,4 +249,156 @@ func TestGripperStopAfterSettledMoveWritesNothing(t *testing.T) {
 			test.That(t, bus.writeCount(), test.ShouldEqual, writes)
 		})
 	}
+}
+
+func TestGripperSetPercentOpenMapping(t *testing.T) {
+	for _, tc := range []struct {
+		submodel string
+		percent  float64
+		want     int
+	}{
+		{submodelG1, 0, 2},
+		{submodelG1, 0.5, 421},
+		{submodelG1, 1, fullyOpenPosition},
+		{submodelG2, 0, 0},
+		{submodelG2, 0.5, 420},
+		{submodelG2, 1, fullyOpenPosition},
+	} {
+		t.Run(fmt.Sprintf("%s/%v", tc.submodel, tc.percent), func(t *testing.T) {
+			bus := newFakeGripperBus(t, 300, 5000)
+			g := newTestGripper(t, bus, tc.submodel)
+			test.That(t, g.SetPercentOpen(context.Background(), tc.percent, nil), test.ShouldBeNil)
+			targets := bus.targets()
+			test.That(t, targets[len(targets)-1], test.ShouldEqual, tc.want)
+
+			got, err := g.PercentOpen(context.Background(), nil)
+			test.That(t, err, test.ShouldBeNil)
+			test.That(t, got, test.ShouldAlmostEqual, tc.percent, 0.002)
+		})
+	}
+}
+
+func TestGripperPercentOpenEndpointsMatchOpenAndGrab(t *testing.T) {
+	for _, submodel := range []string{submodelG1, submodelG2} {
+		t.Run(submodel, func(t *testing.T) {
+			bus := newFakeGripperBus(t, 300, 5000)
+			g := newTestGripper(t, bus, submodel)
+			test.That(t, g.Open(context.Background(), nil), test.ShouldBeNil)
+			_, err := g.Grab(context.Background(), nil)
+			test.That(t, err, test.ShouldBeNil)
+			test.That(t, g.SetPercentOpen(context.Background(), 1, nil), test.ShouldBeNil)
+			test.That(t, g.SetPercentOpen(context.Background(), 0, nil), test.ShouldBeNil)
+			targets := bus.targets()
+			test.That(t, targets[2], test.ShouldEqual, targets[0])
+			test.That(t, targets[3], test.ShouldEqual, targets[1])
+		})
+	}
+}
+
+func TestGripperPercentOpenClamps(t *testing.T) {
+	for _, tc := range []struct {
+		pos  float64
+		want float64
+	}{{-1, 0}, {0, 0}, {850, 1}} {
+		bus := newFakeGripperBus(t, tc.pos, 0)
+		g := newTestGripper(t, bus, submodelG1)
+		got, err := g.PercentOpen(context.Background(), nil)
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, got, test.ShouldEqual, tc.want)
+	}
+}
+
+func TestGripperSetPercentOpenRange(t *testing.T) {
+	bus := newFakeGripperBus(t, 300, 5000)
+	g := newTestGripper(t, bus, submodelG1)
+	for _, p := range []float64{math.NaN(), -0.01, 1.01, math.Inf(1)} {
+		err := g.SetPercentOpen(context.Background(), p, nil)
+		test.That(t, err, test.ShouldNotBeNil)
+		test.That(t, err.Error(), test.ShouldContainSubstring, "percent_open")
+	}
+	test.That(t, bus.writeCount(), test.ShouldEqual, 0)
+}
+
+func TestGripperProperties(t *testing.T) {
+	props, err := (&myGripper{}).Properties(context.Background(), nil)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, props.PercentOpenSupported, test.ShouldBeTrue)
+
+	for name, g := range map[string]gripper.Gripper{
+		ModelNameGripperLite:       &myGripperLite{},
+		ModelNameVacuumGripper:     &myVacuumGripper{},
+		ModelNameVacuumGripperLite: &myVacuumGripper{},
+	} {
+		t.Run(name, func(t *testing.T) {
+			props, err := g.Properties(context.Background(), nil)
+			test.That(t, err, test.ShouldBeNil)
+			test.That(t, props.PercentOpenSupported, test.ShouldBeFalse)
+			test.That(t, rgrpc.IsUnimplementedError(g.SetPercentOpen(context.Background(), 0.5, nil)), test.ShouldBeTrue)
+			_, err = g.PercentOpen(context.Background(), nil)
+			test.That(t, rgrpc.IsUnimplementedError(err), test.ShouldBeTrue)
+		})
+	}
+}
+
+func TestGripperStopCancelsSetPercentOpen(t *testing.T) {
+	for _, submodel := range []string{submodelG1, submodelG2} {
+		t.Run(submodel, func(t *testing.T) {
+			bus := newFakeGripperBus(t, 0, 200)
+			g := newTestGripper(t, bus, submodel)
+			set := startMove(func() error { return g.SetPercentOpen(context.Background(), 1, nil) })
+			waitForTargets(t, bus, 1)
+			test.That(t, isMoving(t, g), test.ShouldBeTrue)
+			test.That(t, g.Stop(context.Background(), nil), test.ShouldBeNil)
+			shouldBeCanceled(t, awaitMove(t, set).err)
+			test.That(t, bus.targets(), test.ShouldHaveLength, 2)
+			waitFor(t, "jaws to settle at the hold", func() bool { return !isMoving(t, g) })
+		})
+	}
+}
+
+func TestGripperSetPercentOpenStreaming(t *testing.T) {
+	const calls = 300
+	for _, submodel := range []string{submodelG1, submodelG2} {
+		t.Run(submodel, func(t *testing.T) {
+			bus := newFakeGripperBus(t, 300, 2000)
+			g := newTestGripper(t, bus, submodel)
+			_, err := g.PercentOpen(context.Background(), nil)
+			test.That(t, err, test.ShouldBeNil)
+			baseline := runtime.NumGoroutine()
+
+			results := make([]<-chan moveResult, calls)
+			percent := func(i int) float64 { return 0.2 + 0.6*float64(i%10)/10 }
+			for i := range calls {
+				results[i] = startMove(func() error { return g.SetPercentOpen(context.Background(), percent(i), nil) })
+				waitForTargets(t, bus, i+1)
+			}
+			for i := range calls - 1 {
+				shouldBeCanceled(t, awaitMove(t, results[i]).err)
+			}
+			test.That(t, awaitMove(t, results[calls-1]).err, test.ShouldBeNil)
+
+			targets := bus.targets()
+			test.That(t, targets, test.ShouldHaveLength, calls)
+			closed := g.closedPosition()
+			last := closed + int(math.Round(percent(calls-1)*float64(fullyOpenPosition-closed)))
+			test.That(t, targets[calls-1], test.ShouldEqual, last)
+			test.That(t, isMoving(t, g), test.ShouldBeFalse)
+			test.That(t, g.opMgr.OpRunning(), test.ShouldBeFalse)
+			waitFor(t, "goroutines to exit", func() bool { return runtime.NumGoroutine() <= baseline })
+		})
+	}
+}
+
+func TestGripperPositionDoCommandDeprecationWarnsOnce(t *testing.T) {
+	bus := newFakeGripperBus(t, 300, 5000)
+	g := newTestGripper(t, bus, submodelG1)
+	logger, logs := logging.NewObservedTestLogger(t)
+	g.logger = logger
+	for range 2 {
+		_, err := g.DoCommand(context.Background(), map[string]any{"get": true})
+		test.That(t, err, test.ShouldBeNil)
+		_, err = g.DoCommand(context.Background(), map[string]any{"set": 400.0})
+		test.That(t, err, test.ShouldBeNil)
+	}
+	test.That(t, logs.FilterMessageSnippet("deprecated").Len(), test.ShouldEqual, 1)
 }

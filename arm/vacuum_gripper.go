@@ -9,6 +9,7 @@ import (
 	"github.com/golang/geo/r3"
 	"go.viam.com/rdk/components/arm"
 	"go.viam.com/rdk/components/gripper"
+	"go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
@@ -222,6 +223,21 @@ func (g *myVacuumGripper) DoCommand(ctx context.Context, cmd map[string]any) (ma
 
 func (g *myVacuumGripper) IsMoving(context.Context) (bool, error) {
 	return g.isMoving.Load(), nil
+}
+
+// SetPercentOpen is unsupported: a vacuum gripper has no jaws.
+func (g *myVacuumGripper) SetPercentOpen(context.Context, float64, map[string]any) error {
+	return grpc.UnimplementedError
+}
+
+// PercentOpen is unsupported: a vacuum gripper has no jaws.
+func (g *myVacuumGripper) PercentOpen(context.Context, map[string]any) (float64, error) {
+	return 0, grpc.UnimplementedError
+}
+
+// Properties reports that a vacuum gripper does not support percent-open control.
+func (g *myVacuumGripper) Properties(context.Context, map[string]any) (gripper.Properties, error) {
+	return gripper.Properties{PercentOpenSupported: false}, nil
 }
 
 func (g *myVacuumGripper) Stop(context.Context, map[string]any) error {
