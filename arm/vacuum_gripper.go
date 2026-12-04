@@ -10,7 +10,6 @@ import (
 	"go.viam.com/rdk/components/arm"
 	"go.viam.com/rdk/components/gripper"
 	"go.viam.com/rdk/logging"
-	"go.viam.com/rdk/operation"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/spatialmath"
@@ -106,7 +105,6 @@ func newVacuumGripper(ctx context.Context, deps resource.Dependencies, config re
 		model:   config.Model,
 		mf:      mf,
 		useMesh: useMesh,
-		opMgr:   operation.NewSingleOperationManager(),
 	}
 
 	g.arm, err = arm.FromProvider(deps, newConf.Arm)
@@ -134,8 +132,7 @@ type myVacuumGripper struct {
 
 	arm arm.Arm
 
-	opMgr     *operation.SingleOperationManager
-	moving    atomic.Int32
+	motion    latestWins
 	commanded atomic.Int32
 
 	detected       detectedGripper
@@ -146,10 +143,8 @@ type myVacuumGripper struct {
 }
 
 func (g *myVacuumGripper) Grab(ctx context.Context, extra map[string]any) (bool, error) {
-	g.moving.Add(1)
-	defer g.moving.Add(-1)
-	ctx, done := g.opMgr.New(ctx)
-	defer done()
+	ctx, end := g.motion.begin(ctx)
+	defer end()
 	return g.grab(ctx)
 }
 
@@ -182,10 +177,8 @@ func (g *myVacuumGripper) grab(ctx context.Context) (bool, error) {
 const defaultVacuumSealTimeout = 100 * time.Millisecond
 
 func (g *myVacuumGripper) Open(ctx context.Context, extra map[string]any) error {
-	g.moving.Add(1)
-	defer g.moving.Add(-1)
-	ctx, done := g.opMgr.New(ctx)
-	defer done()
+	ctx, end := g.motion.begin(ctx)
+	defer end()
 	return g.setSuction(ctx, false)
 }
 
@@ -239,7 +232,7 @@ func (g *myVacuumGripper) DoCommand(ctx context.Context, cmd map[string]any) (ma
 }
 
 func (g *myVacuumGripper) IsMoving(context.Context) (bool, error) {
-	return g.moving.Load() > 0, nil
+	return g.motion.moving.Load() > 0, nil
 }
 
 // SetPercentOpen drives the vacuum, which is binary (on or off): below 0.5 it
@@ -249,10 +242,8 @@ func (g *myVacuumGripper) SetPercentOpen(ctx context.Context, percentOpen float6
 	if err := validatePercentOpen(percentOpen); err != nil {
 		return err
 	}
-	g.moving.Add(1)
-	defer g.moving.Add(-1)
-	ctx, done := g.opMgr.New(ctx)
-	defer done()
+	ctx, end := g.motion.begin(ctx)
+	defer end()
 	if percentOpen < 0.5 {
 		_, err := g.grab(ctx)
 		return err
@@ -273,8 +264,8 @@ func (g *myVacuumGripper) Properties(context.Context, map[string]any) (gripper.P
 
 // Stop cancels any call in flight and leaves the vacuum as it is, so a held part is not dropped.
 func (g *myVacuumGripper) Stop(ctx context.Context, _ map[string]any) error {
-	_, done := g.opMgr.New(ctx)
-	done()
+	_, release := g.motion.acquire(ctx)
+	release()
 	return nil
 }
 

@@ -12,7 +12,6 @@ import (
 
 	"go.viam.com/rdk/components/gripper"
 	"go.viam.com/rdk/logging"
-	"go.viam.com/rdk/operation"
 	"go.viam.com/test"
 )
 
@@ -378,7 +377,7 @@ func TestGripperSetPercentOpenStreaming(t *testing.T) {
 			last := closed + int(math.Round(percent(calls-1)*float64(fullyOpenPosition-closed)))
 			test.That(t, targets[calls-1], test.ShouldEqual, last)
 			test.That(t, isMoving(t, g), test.ShouldBeFalse)
-			test.That(t, g.opMgr.OpRunning(), test.ShouldBeFalse)
+			test.That(t, g.motion.moving.Load(), test.ShouldEqual, 0)
 			waitFor(t, "goroutines to exit", func() bool { return runtime.NumGoroutine() <= baseline })
 		})
 	}
@@ -451,7 +450,7 @@ func TestGripperSetDoCommandAboveOpen(t *testing.T) {
 func newTestGripperLite(t *testing.T) (*myGripperLite, *recordingArm) {
 	t.Helper()
 	a := &recordingArm{}
-	return &myGripperLite{arm: a, opMgr: operation.NewSingleOperationManager(), logger: logging.NewTestLogger(t)}, a
+	return &myGripperLite{arm: a, logger: logging.NewTestLogger(t)}, a
 }
 
 func TestGripperLitePercentOpenMatchesGrabAndOpen(t *testing.T) {
@@ -535,4 +534,57 @@ func TestGripperLiteSetPercentOpenStreaming(t *testing.T) {
 	test.That(t, got, test.ShouldEqual, 1.0)
 	test.That(t, isMovingAny(t, g), test.ShouldBeFalse)
 	waitFor(t, "goroutines to exit", func() bool { return runtime.NumGoroutine() <= baseline })
+}
+
+// registered waits until a command newer than the one owning prev has entered the guard.
+func registered(t *testing.T, l *latestWins, prev chan struct{}) chan struct{} {
+	t.Helper()
+	var done chan struct{}
+	waitFor(t, "command to enter the guard", func() bool {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		done = l.done
+		return done != prev
+	})
+	return done
+}
+
+func TestGripperOlderWaiterNeverOverwritesNewer(t *testing.T) {
+	bus := newFakeGripperBus(t, 0, 5000)
+	g := newTestGripper(t, bus, submodelG1)
+	gated, release := bus.holdTargetWrites()
+
+	a := startMove(func() error { return g.SetPercentOpen(context.Background(), 1, nil) })
+	<-gated
+	dA := registered(t, &g.motion, nil)
+	b := startMove(func() error { return g.SetPercentOpen(context.Background(), 0, nil) })
+	dB := registered(t, &g.motion, dA)
+	c := startMove(func() error { return g.SetPercentOpen(context.Background(), 0.5, nil) })
+	registered(t, &g.motion, dB)
+	release()
+
+	shouldBeCanceled(t, awaitMove(t, a).err)
+	shouldBeCanceled(t, awaitMove(t, b).err)
+	test.That(t, awaitMove(t, c).err, test.ShouldBeNil)
+	test.That(t, bus.targets(), test.ShouldResemble, []int{fullyOpenPosition, 421})
+	test.That(t, isMoving(t, g), test.ShouldBeFalse)
+}
+
+func TestGripperBurstLastEnteredWins(t *testing.T) {
+	const calls = 50
+	bus := newFakeGripperBus(t, 0, 5000)
+	g := newTestGripper(t, bus, submodelG1)
+	results := make([]<-chan moveResult, calls)
+	var prev chan struct{}
+	for i := range calls {
+		results[i] = startMove(func() error { return g.SetPercentOpen(context.Background(), float64(i)/calls, nil) })
+		prev = registered(t, &g.motion, prev)
+	}
+	for i := range calls - 1 {
+		shouldBeCanceled(t, awaitMove(t, results[i]).err)
+	}
+	test.That(t, awaitMove(t, results[calls-1]).err, test.ShouldBeNil)
+	targets := bus.targets()
+	test.That(t, targets[len(targets)-1], test.ShouldEqual, 2+int(math.Round(float64(calls-1)/calls*838)))
+	test.That(t, isMoving(t, g), test.ShouldBeFalse)
 }
