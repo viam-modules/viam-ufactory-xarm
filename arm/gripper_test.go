@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"go.viam.com/rdk/components/arm"
 	"go.viam.com/rdk/components/gripper"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/test"
@@ -587,4 +588,42 @@ func TestGripperBurstLastEnteredWins(t *testing.T) {
 	targets := bus.targets()
 	test.That(t, targets[len(targets)-1], test.ShouldEqual, 2+int(math.Round(float64(calls-1)/calls*838)))
 	test.That(t, isMoving(t, g), test.ShouldBeFalse)
+}
+
+func TestGripperDeprecatedCommandResponses(t *testing.T) {
+	bus := newFakeGripperBus(t, 300, 5000)
+	g := newTestGripper(t, bus, submodelG1)
+	for range 2 {
+		resp, err := g.DoCommand(context.Background(), map[string]any{"get": true})
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, resp, test.ShouldHaveLength, 2)
+		test.That(t, resp["pos"], test.ShouldEqual, 300)
+		test.That(t, resp["deprecated"], test.ShouldEqual, `DoCommand "get" is deprecated and will be removed in a future release; `+
+			`use the gripper API's SetPercentOpen and GetPercentOpen instead`)
+
+		resp, err = g.DoCommand(context.Background(), map[string]any{"set": 300.0})
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, resp, test.ShouldHaveLength, 2)
+		test.That(t, resp["position"], test.ShouldEqual, 300)
+		test.That(t, resp["deprecated"], test.ShouldContainSubstring, `DoCommand "set" is deprecated and will be removed`)
+	}
+	g.arm = &forwardingArm{Arm: g.arm}
+	for _, cmd := range []map[string]any{
+		{setGripperSpeedKey: 2000.0},
+		{getGripperSpeedKey: true},
+		{grabWithTorqueKey: map[string]any{}},
+	} {
+		resp, err := g.DoCommand(context.Background(), cmd)
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, resp, test.ShouldNotContainKey, "deprecated")
+	}
+}
+
+// forwardingArm answers the commands the gripper forwards to the arm without touching hardware.
+type forwardingArm struct {
+	arm.Arm
+}
+
+func (a *forwardingArm) DoCommand(context.Context, map[string]any) (map[string]any, error) {
+	return map[string]any{"ok": true}, nil
 }
