@@ -19,7 +19,7 @@ import (
 // plan, when each setpoint was due and when it was sent, and the controller's
 // real-time joint data with the rich report's status alongside each sample.
 // The top-level and per-sample key names follow the UR module's
-// realtime_trajectory files, so one plotter reads both.
+// realtime_trajectory files, so the same tools read both.
 //
 // Telemetry must never affect motion. The move goroutine only appends to
 // slices it owns; samples are routed, and files written, on the logger's own

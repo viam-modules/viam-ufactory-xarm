@@ -305,11 +305,7 @@ Every move writes one JSON file to `telemetry_output_path`, named `<start time i
 - the controller's 250 Hz commanded and measured joint data from its real-time port (30000, firmware 2.1.0 or later) in `realtime_samples`, each with the controller error code, warning code and brake and servo masks at that moment;
 - `rt_drops`, samples lost because the module fell behind. Gaps in the real-time data, such as a dropped connection or a controller restart, show as jumps in the samples' controller timestamps (`timestamp_us`).
 
-Samples keep coming for 300 ms after a move ends, to show the arm settling. The keys match the UR module's telemetry files. To plot a file (needs matplotlib):
-
-```sh
-python3 scripts/plot_telemetry.py <file>.json
-```
+Samples keep coming for 300 ms after a move ends, or until the next move begins, to show the arm settling. The keys match the UR module's telemetry files.
 
 If the controller has no real-time port, moves still run and their files have no samples.
 
