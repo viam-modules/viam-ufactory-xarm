@@ -451,7 +451,6 @@ type sendJSON struct {
 	ReceivedUS *int64 `json:"received_us,omitempty"`
 	IntendedUS int64  `json:"intended_us"`
 	SentUS     int64  `json:"sent_us"`
-	LateUS     int64  `json:"late_us"`
 }
 
 // sampleJSON is one real-time sample. timestamp_us is the controller's clock;
@@ -527,7 +526,6 @@ func (l *moveLogger) encode(r *moveRecord) telemetryFile {
 			Step:       s.step,
 			IntendedUS: s.intended.Sub(r.start).Microseconds(),
 			SentUS:     s.sent.Sub(r.start).Microseconds(),
-			LateUS:     s.sent.Sub(s.intended).Microseconds(),
 		}
 		if !s.received.IsZero() {
 			us := s.received.Sub(r.start).Microseconds()

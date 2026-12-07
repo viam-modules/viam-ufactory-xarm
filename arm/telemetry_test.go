@@ -164,7 +164,7 @@ func TestMoveLogger(t *testing.T) {
 		test.That(t, len(f.Sends), test.ShouldEqual, 3)
 		test.That(t, f.Sends[2].Step, test.ShouldEqual, 2)
 		test.That(t, f.Sends[2].IntendedUS, test.ShouldEqual, 20000)
-		test.That(t, f.Sends[2].LateUS, test.ShouldEqual, 2000)
+		test.That(t, f.Sends[2].SentUS, test.ShouldEqual, 22000)
 		test.That(t, f.Sends[2].ReceivedUS, test.ShouldBeNil)
 
 		test.That(t, len(f.RealtimeSamples), test.ShouldEqual, 3)

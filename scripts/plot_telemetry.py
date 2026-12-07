@@ -106,7 +106,7 @@ def main():
     ax["velocity"].set_ylabel("velocity (rad/s)")
 
     if "late" in ax:
-        ax["late"].plot([s["sent_us"] / 1e6 for s in sends], [s["late_us"] / 1e3 for s in sends], ".", ms=3)
+        ax["late"].plot([s["sent_us"] / 1e6 for s in sends], [(s["sent_us"] - s["intended_us"]) / 1e3 for s in sends], ".", ms=3)
         ax["late"].set_ylabel("send late (ms)")
 
     if "status" in ax:
