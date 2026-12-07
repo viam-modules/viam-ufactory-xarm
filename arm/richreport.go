@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net"
 	"strconv"
@@ -16,27 +15,16 @@ import (
 	"go.viam.com/rdk/logging"
 )
 
-// The controller pushes a status packet on each of its report ports to every
-// connected client; nothing is sent to it. Port 30002 ("rich") carries the
-// most fields, including configuration such as the TCP payload that the
-// command socket on port 502 has no register to read.
+// Port 30002 ("rich") carries the most fields of any report port, including
+// configuration such as the TCP payload that the command socket on port 502
+// has no register to read. The module's control path reads it, so the arm
+// does not configure without it.
 const (
 	defaultRichPort = 30002
-	// reportStaleAfter bounds how old the latest packet may be before readers
-	// stop trusting it, and how long a connection may go silent before it is
-	// dropped. The controller pushes several packets a second, so a gap this
-	// long means the stream is down.
-	reportStaleAfter = 2 * time.Second
-	// The report port is on the same host as the command socket, which is
-	// already connected by the time the stream starts, so a dial either
-	// succeeds or is refused almost at once.
-	reportDialTimeout = time.Second
 	// richFirstTimeout bounds how long startup waits for the first packet on
 	// a connection that is already open.
-	richFirstTimeout   = time.Second
-	reportRetryInitial = 500 * time.Millisecond
-	reportRetryCeiling = 10 * time.Second
-	richPollInterval   = 50 * time.Millisecond
+	richFirstTimeout = time.Second
+	richPollInterval = 50 * time.Millisecond
 	// richConfirmTimeout bounds how long a caller waits for the rich report
 	// to reflect a command it just sent. Packets arrive every 200 ms, so this
 	// covers one missed packet, one sent just before the command took effect,
@@ -49,7 +37,6 @@ const (
 // 4-byte length prefix. They match the xArm Python SDK's report parser
 // (xarm/x3/base.py, __handle_report_normal, which the rich parser runs first).
 const (
-	reportLengthSize     = 4
 	richOffsetStateMode  = 4  // low nibble state, high nibble mode
 	richOffsetCmdNum     = 5  // queued commands; big-endian uint16
 	richOffsetBrake      = 87 // bit n set: joint n+1's brake is released
@@ -128,8 +115,7 @@ type richStream struct {
 	latest   richReport
 	received time.Time // zero until the first packet
 
-	cancel context.CancelFunc
-	done   chan struct{} // closed when run returns
+	conn *reportConn
 }
 
 // newRichStream connects to the rich report port at addr and streams from it
@@ -152,25 +138,18 @@ func newRichStream(ctx context.Context, addr string, logger logging.Logger) (*ri
 
 // start makes the first connection and hands it to the background goroutine.
 func (s *richStream) start(ctx context.Context) error {
-	conn, err := s.dial(ctx)
-	if err != nil {
-		return fmt.Errorf("cannot connect to the controller report port %s: %w", s.addr, err)
+	s.conn = &reportConn{
+		name:         "controller report",
+		addr:         s.addr,
+		logger:       s.logger,
+		minLen:       richMinLength,
+		maxLen:       richMaxLength,
+		onPacket:     s.handlePacket,
+		staleAfter:   s.staleAfter,
+		retryInitial: s.retryInitial,
+		retryCeiling: s.retryCeiling,
 	}
-	runCtx, cancel := context.WithCancel(context.Background())
-	s.cancel = cancel
-	s.done = make(chan struct{})
-	go func() {
-		defer close(s.done)
-		s.run(runCtx, conn)
-	}()
-	return nil
-}
-
-func (s *richStream) dial(ctx context.Context) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(ctx, reportDialTimeout)
-	defer cancel()
-	var d net.Dialer
-	return d.DialContext(ctx, "tcp", s.addr)
+	return s.conn.start(ctx, true)
 }
 
 // close stops the background goroutine and waits for it to exit, so nothing
@@ -180,77 +159,16 @@ func (s *richStream) close() {
 	if s == nil {
 		return
 	}
-	s.cancel()
-	<-s.done
+	s.conn.close()
 }
 
-// run streams from conn, then reconnects with exponential backoff until ctx is
-// cancelled. A controller reboot drops the connection, so reconnecting is the
-// normal path, not an exceptional one. Only losing a working connection is a
-// warning; retries stay at debug so a controller that stays down doesn't flood
-// the logs.
-func (s *richStream) run(ctx context.Context, conn net.Conn) {
-	backoff := s.retryInitial
-	for {
-		if conn != nil {
-			gotPacket, err := s.stream(ctx, conn)
-			if ctx.Err() != nil {
-				return
-			}
-			if gotPacket {
-				s.logger.Warnf("controller report stream on %s dropped, reconnecting: %v", s.addr, err)
-				backoff = s.retryInitial
-			} else {
-				s.logger.Debugf("controller report stream on %s failed: %v", s.addr, err)
-			}
-		}
-
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(backoff):
-		}
-		backoff = min(2*backoff, s.retryCeiling)
-
-		var err error
-		if conn, err = s.dial(ctx); err != nil {
-			conn = nil
-			s.logger.Debugf("reconnecting controller report stream on %s: %v", s.addr, err)
-		}
+func (s *richStream) handlePacket(pkt []byte) error {
+	r, err := decodeRich(pkt)
+	if err != nil {
+		return err
 	}
-}
-
-// stream reads packets from conn until it fails, then closes it. gotPacket
-// reports whether at least one packet was stored, which run uses to tell a
-// dropped connection from one that never delivered anything.
-func (s *richStream) stream(ctx context.Context, conn net.Conn) (gotPacket bool, err error) {
-	defer func() { _ = conn.Close() }() //nolint:errcheck // read-only socket; nothing to recover on close
-	// Unblock the read below as soon as the stream is closed.
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() }) //nolint:errcheck
-	defer stop()
-
-	for {
-		// A controller that stops sending without closing the socket would
-		// otherwise leave the stream blocked on a dead connection forever.
-		if err = conn.SetReadDeadline(time.Now().Add(s.staleAfter)); err != nil {
-			return gotPacket, err
-		}
-		var pkt []byte
-		if pkt, err = readReportPacket(conn); err != nil {
-			return gotPacket, err
-		}
-		// A packet that fails to decode means the stream has lost its framing,
-		// so reconnect rather than keep reading at the wrong offset.
-		var r richReport
-		if r, err = decodeRich(pkt); err != nil {
-			return gotPacket, err
-		}
-		s.store(r)
-		if !gotPacket {
-			gotPacket = true
-			s.logger.Debugf("controller report stream on %s connected", s.addr)
-		}
-	}
+	s.store(r)
+	return nil
 }
 
 func (s *richStream) store(r richReport) {
@@ -346,26 +264,7 @@ func (s *richStream) tcpLoad() (reportedTCPLoad, error) {
 	return r.TCPLoad, nil
 }
 
-// readReportPacket reads one length-prefixed packet, prefix included. The
-// length is big-endian, unlike the little-endian values inside the packet.
-func readReportPacket(r io.Reader) ([]byte, error) {
-	var prefix [reportLengthSize]byte
-	if _, err := io.ReadFull(r, prefix[:]); err != nil {
-		return nil, err
-	}
-	n := binary.BigEndian.Uint32(prefix[:])
-	if n < richMinLength || n > richMaxLength {
-		return nil, fmt.Errorf("report length %d outside [%d, %d]", n, richMinLength, richMaxLength)
-	}
-	pkt := make([]byte, n)
-	copy(pkt, prefix[:])
-	if _, err := io.ReadFull(r, pkt[reportLengthSize:]); err != nil {
-		return nil, err
-	}
-	return pkt, nil
-}
-
-// decodeRich parses a packet from readReportPacket. It rejects the same
+// decodeRich parses a rich report packet, length prefix included. It rejects the same
 // out-of-range values the Python SDK does, since those mean a misframed or
 // corrupt packet rather than a real controller state.
 func decodeRich(pkt []byte) (richReport, error) {
