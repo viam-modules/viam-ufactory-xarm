@@ -122,8 +122,10 @@ type moveLoggerConfig struct {
 }
 
 // moveLogger writes one telemetry file per move. It reads real-time samples
-// for the life of the arm, so a move that starts while the previous one's tail
-// is still collecting gets every sample too.
+// for the life of the arm and collects them for one move at a time: the
+// running move, or the last one during its tail. The arm's operation manager
+// waits for a move's finish before the next move begins, and the next move
+// ends the previous one's tail, so each sample belongs to at most one move.
 type moveLogger struct {
 	cfg        moveLoggerConfig
 	logger     logging.Logger
@@ -134,9 +136,11 @@ type moveLogger struct {
 	// write persists a finished record; a field so tests can stall it.
 	write func(*moveRecord) error
 
-	mu     sync.Mutex
-	active []*moveRecord
-	tail   []*moveRecord
+	mu sync.Mutex
+	// cur is the running move, or the last one while its tail is open.
+	cur *moveRecord
+	// ended holds moves whose tail has closed, for run to write.
+	ended  []*moveRecord
 	closed bool
 
 	stop     chan struct{}
@@ -215,7 +219,17 @@ func (l *moveLogger) begin(info moveInfo) *moveRecord {
 	if l.closed {
 		return nil
 	}
-	l.active = append(l.active, r)
+	if prev := l.cur; prev != nil {
+		if prev.deadline.IsZero() {
+			// Its goroutine may still be appending sends, which writing must not
+			// read concurrently.
+			l.logger.Debugf("a move began while another was running; not writing the earlier move's telemetry")
+		} else {
+			prev.deadline = r.start
+			l.ended = append(l.ended, prev)
+		}
+	}
+	l.cur = r
 	return r
 }
 
@@ -258,7 +272,8 @@ func (r *moveRecord) addPoint(positions []float64, t time.Duration) int {
 }
 
 // finish ends the move. The record keeps collecting samples for the tail
-// window, then the logger writes it. Safe to call on a nil record.
+// window, or until the next move begins, then the logger writes it. Safe to
+// call on a nil record.
 func (r *moveRecord) finish(outcome error) {
 	if r == nil {
 		return
@@ -267,18 +282,15 @@ func (r *moveRecord) finish(outcome error) {
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	i := slices.Index(l.active, r)
-	if i < 0 {
-		// The logger closed while the move ran.
+	if l.cur != r {
+		// The logger closed, or another move began, while this one ran.
 		return
 	}
-	l.active = slices.Delete(l.active, i, i+1)
 	r.end, r.outcome, r.deadline = now, outcome, now.Add(l.tailWindow)
-	l.tail = append(l.tail, r)
 }
 
-// run routes samples to every move that is running or in its tail, and writes
-// each move's file once its tail has closed. While a file is being written,
+// run routes samples to the current move, and writes each move's file once
+// its tail has closed. While a file is being written,
 // samples wait in the source channel, which holds seconds of them.
 func (l *moveLogger) run() {
 	defer close(l.runDone)
@@ -303,27 +315,18 @@ func (l *moveLogger) run() {
 
 func (l *moveLogger) route(smp rtSample) {
 	l.mu.Lock()
-	if len(l.active) == 0 && len(l.tail) == 0 {
-		l.mu.Unlock()
-		return
-	}
-	s := telemetrySample{rt: smp}
-	if l.cfg.status != nil {
-		if st, err := l.cfg.status(); err == nil {
-			s.status, s.statusOK = st, true
+	// Samples that waited in the channel during a write can predate the
+	// current move; they are dropped rather than given to a move that had not
+	// begun.
+	if r := l.cur; r != nil && !smp.HostRecv.Before(r.start) &&
+		(r.deadline.IsZero() || smp.HostRecv.Before(r.deadline)) {
+		s := telemetrySample{rt: smp}
+		if l.cfg.status != nil {
+			if st, err := l.cfg.status(); err == nil {
+				s.status, s.statusOK = st, true
+			}
 		}
-	}
-	// Samples that waited in the channel during a write can predate a move
-	// that began meanwhile, so each move takes only samples from its own span.
-	for _, r := range l.active {
-		if !smp.HostRecv.Before(r.start) {
-			l.add(r, s)
-		}
-	}
-	for _, r := range l.tail {
-		if !smp.HostRecv.Before(r.start) && smp.HostRecv.Before(r.deadline) {
-			l.add(r, s)
-		}
+		l.add(r, s)
 	}
 	l.mu.Unlock()
 	l.flushExpired(time.Now())
@@ -343,14 +346,12 @@ func (l *moveLogger) add(r *moveRecord, s telemetrySample) {
 // finishing.
 func (l *moveLogger) flushExpired(now time.Time) {
 	l.mu.Lock()
-	var ready []*moveRecord
-	l.tail = slices.DeleteFunc(l.tail, func(r *moveRecord) bool {
-		if now.Before(r.deadline) {
-			return false
-		}
-		ready = append(ready, r)
-		return true
-	})
+	if r := l.cur; r != nil && !r.deadline.IsZero() && !now.Before(r.deadline) {
+		l.ended = append(l.ended, r)
+		l.cur = nil
+	}
+	ready := l.ended
+	l.ended = nil
 	l.mu.Unlock()
 	l.writeAll(ready)
 }
@@ -361,16 +362,21 @@ func (l *moveLogger) flushExpired(now time.Time) {
 func (l *moveLogger) shutdown() {
 	l.mu.Lock()
 	l.closed = true
-	pending := l.tail
-	if n := len(l.active); n > 0 {
-		l.logger.Debugf("not writing telemetry for %d move(s) still running at close", n)
+	pending := l.ended
+	if r := l.cur; r != nil {
+		if r.deadline.IsZero() {
+			l.logger.Debugf("not writing telemetry for a move still running at close")
+		} else {
+			pending = append(pending, r)
+		}
 	}
-	l.active, l.tail = nil, nil
+	l.cur, l.ended = nil, nil
 	l.mu.Unlock()
 	l.writeAll(pending)
 }
 
-// writeAll writes records that have left l.tail, so nothing else reads them.
+// writeAll writes records that the logger no longer holds, so nothing else
+// reads them.
 func (l *moveLogger) writeAll(records []*moveRecord) {
 	for _, r := range records {
 		r.dropsAtEnd = l.drops()

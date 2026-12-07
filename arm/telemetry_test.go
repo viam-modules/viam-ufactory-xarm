@@ -218,18 +218,33 @@ func TestMoveLogger(t *testing.T) {
 		}
 	})
 
-	t.Run("a sample reaches every move still collecting", func(t *testing.T) {
+	t.Run("the next move ends the previous move's tail", func(t *testing.T) {
 		dir := t.TempDir()
-		l, ch := startTestMoveLogger(t, moveLoggerConfig{dir: dir})
-		first := l.begin(unaryInfo())
-		first.finish(nil)
-		second := l.begin(unaryInfo())
-		sendRT(t, l, ch, rtAt(1000))
-		second.finish(nil)
+		l, ch := newTestMoveLogger(t, moveLoggerConfig{dir: dir})
+		l.tailWindow = time.Hour
+		l.start()
+		t.Cleanup(l.close)
 
-		for _, name := range waitForTelemetryFiles(t, dir, 2) {
-			test.That(t, len(readTelemetry(t, filepath.Join(dir, name)).RealtimeSamples), test.ShouldEqual, 1)
+		first := l.begin(unaryInfo())
+		sendRT(t, l, ch, rtAt(1000))
+		first.finish(nil)
+		sendRT(t, l, ch, rtAt(2000))
+		second := l.begin(unaryInfo())
+		sendRT(t, l, ch, rtAt(3000))
+		// The first move is written without waiting out its hour-long tail.
+		waitForTelemetryFiles(t, dir, 1)
+		second.finish(nil)
+		l.close()
+
+		var got [][]uint64
+		for _, name := range telemetryFiles(t, dir) {
+			var us []uint64
+			for _, smp := range readTelemetry(t, filepath.Join(dir, name)).RealtimeSamples {
+				us = append(us, smp.TimestampUS)
+			}
+			got = append(got, us)
 		}
+		test.That(t, got, test.ShouldResemble, [][]uint64{{1000, 2000}, {3000}})
 	})
 
 	t.Run("status fields are absent without a fresh rich report", func(t *testing.T) {
@@ -262,69 +277,80 @@ func TestMoveLogger(t *testing.T) {
 		first := l.begin(unaryInfo())
 		first.finish(nil)
 		<-started // the first write is stuck
-		// The router is busy writing, so samples wait in the channel for it,
-		// including these that arrived before the next moves began.
+		// The logger is busy writing, so samples wait in the channel for it,
+		// including these that arrived before the next move began.
 		for i := range 5 {
 			early := rtAt(uint64(100 * (i + 1)))
 			early.HostRecv = early.HostRecv.Add(-time.Second)
 			ch <- early
 		}
-		// One move is still running when the samples are routed and one is in
-		// its tail.
-		running, ended := l.begin(unaryInfo()), l.begin(unaryInfo())
+		second := l.begin(unaryInfo())
 		for i := range 10 {
 			ch <- rtAt(uint64(1000 + 4000*i))
 		}
-		ended.finish(nil)
 		close(release)
 
-		firstUS := func(r *moveRecord) uint64 {
-			if len(r.samples) == 0 {
-				return 0
-			}
-			return r.samples[0].rt.ControllerUS
-		}
 		deadline := time.Now().Add(2 * time.Second)
 		for {
 			l.mu.Lock()
-			n, us := len(running.samples), firstUS(running)
+			n := len(second.samples)
+			var firstUS uint64
+			if n > 0 {
+				firstUS = second.samples[0].rt.ControllerUS
+			}
 			l.mu.Unlock()
 			if n >= 10 {
 				test.That(t, n, test.ShouldEqual, 10)
-				test.That(t, us, test.ShouldEqual, 1000)
+				test.That(t, firstUS, test.ShouldEqual, 1000)
 				break
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("running move collected %d samples, want 10", n)
+				t.Fatalf("second move collected %d samples, want 10", n)
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
-		running.finish(nil)
+		second.finish(nil)
 		l.close()
-		// close waited for run to exit, so the records and written are settled.
-		test.That(t, len(ended.samples), test.ShouldEqual, 10)
-		test.That(t, firstUS(ended), test.ShouldEqual, 1000)
-		test.That(t, written, test.ShouldResemble, []*moveRecord{first, ended, running})
+		// close waited for run to exit, so written is settled.
+		test.That(t, written, test.ShouldResemble, []*moveRecord{first, second})
 	})
 
-	t.Run("close writes ended moves without waiting out the tail", func(t *testing.T) {
+	t.Run("close writes an ended move without waiting out its tail", func(t *testing.T) {
 		dir := t.TempDir()
 		l, _ := newTestMoveLogger(t, moveLoggerConfig{dir: dir})
 		l.tailWindow = time.Hour
 		l.start()
 
-		running := l.begin(unaryInfo())
 		l.begin(moveInfo{kind: moveKindDirect, mode: moveModePosition, dof: 6}).finish(nil)
 		l.close()
 
 		names := telemetryFiles(t, dir)
 		test.That(t, len(names), test.ShouldEqual, 1)
 		test.That(t, names[0], test.ShouldEndWith, "_arm_direct.json")
-
-		running.finish(nil)
 		test.That(t, l.begin(unaryInfo()), test.ShouldBeNil)
+	})
+
+	t.Run("a move still running at close is not written", func(t *testing.T) {
+		dir := t.TempDir()
+		l, _ := startTestMoveLogger(t, moveLoggerConfig{dir: dir})
+		running := l.begin(unaryInfo())
 		l.close()
-		test.That(t, len(telemetryFiles(t, dir)), test.ShouldEqual, 1)
+		running.finish(nil)
+		test.That(t, telemetryFiles(t, dir), test.ShouldBeEmpty)
+	})
+
+	t.Run("a move that begins while another runs replaces it", func(t *testing.T) {
+		dir := t.TempDir()
+		l, _ := startTestMoveLogger(t, moveLoggerConfig{dir: dir})
+		replaced := l.begin(unaryInfo())
+		next := l.begin(moveInfo{kind: moveKindDirect, mode: moveModePosition, dof: 6})
+		replaced.finish(nil)
+		next.finish(nil)
+		l.close()
+
+		names := telemetryFiles(t, dir)
+		test.That(t, len(names), test.ShouldEqual, 1)
+		test.That(t, names[0], test.ShouldEndWith, "_arm_direct.json")
 	})
 
 	t.Run("nil logger and record", func(t *testing.T) {
