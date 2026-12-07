@@ -325,24 +325,24 @@ func TestControllerError(t *testing.T) {
 
 func TestConfirmMode(t *testing.T) {
 	ctx := context.Background()
-	newArm := func(t *testing.T, s *reportStream) *xArm {
+	newArm := func(t *testing.T, s *richStream) *xArm {
 		t.Helper()
-		x := &xArm{logger: logging.NewTestLogger(t), report: s, dof: 6}
+		x := &xArm{logger: logging.NewTestLogger(t), richStream: s, dof: 6}
 		x.markStateWrite()
 		// Packets stored right after must count as received after the write.
 		time.Sleep(time.Millisecond)
 		return x
 	}
-	// Outlive reportConfirmTimeout, so a test that waits it out still sees a
+	// Outlive richConfirmTimeout, so a test that waits it out still sees a
 	// fresh packet rather than a stream that has gone stale.
-	newStream := func(t *testing.T) *reportStream {
+	newStream := func(t *testing.T) *richStream {
 		t.Helper()
-		s := newStoredReportStream(t)
+		s := newStoredRichStream(t)
 		s.staleAfter = 5 * time.Second
 		return s
 	}
 	// manualReady is an arm in manual mode with all six joints live.
-	manualReady := controllerReport{Mode: manualMode, State: reportStateSleeping, EnableMask: 0x3F, BrakeMask: 0x3F}
+	manualReady := richReport{Mode: manualMode, State: reportStateSleeping, EnableMask: 0x3F, BrakeMask: 0x3F}
 
 	t.Run("report shows the mode", func(t *testing.T) {
 		s := newStream(t)
@@ -354,7 +354,7 @@ func TestConfirmMode(t *testing.T) {
 	t.Run("report shows the mode but servos disabled after an e-stop", func(t *testing.T) {
 		s := newStream(t)
 		x := newArm(t, s)
-		s.store(controllerReport{Mode: manualMode, State: 5})
+		s.store(richReport{Mode: manualMode, State: 5})
 		err := x.confirmMode(ctx, manualMode)
 		test.That(t, err, test.ShouldNotBeNil)
 		test.That(t, err.Error(), test.ShouldContainSubstring, "reports mode 2 state 5, servos enabled 00000000")
@@ -363,18 +363,18 @@ func TestConfirmMode(t *testing.T) {
 	t.Run("report shows a controller error", func(t *testing.T) {
 		s := newStream(t)
 		x := newArm(t, s)
-		s.store(controllerReport{Mode: 0, State: 4, ErrorCode: 0x25})
+		s.store(richReport{Mode: 0, State: 4, ErrorCode: 0x25})
 		start := time.Now()
 		err := x.confirmMode(ctx, manualMode)
 		test.That(t, err, test.ShouldNotBeNil)
 		test.That(t, err.Error(), test.ShouldContainSubstring, "C37")
-		test.That(t, time.Since(start), test.ShouldBeLessThan, reportConfirmTimeout)
+		test.That(t, time.Since(start), test.ShouldBeLessThan, richConfirmTimeout)
 	})
 
 	t.Run("report shows another mode", func(t *testing.T) {
 		s := newStream(t)
 		x := newArm(t, s)
-		s.store(controllerReport{Mode: 0, State: 4})
+		s.store(richReport{Mode: 0, State: 4})
 		err := x.confirmMode(ctx, manualMode)
 		test.That(t, err, test.ShouldNotBeNil)
 		test.That(t, err.Error(), test.ShouldContainSubstring, "reports mode 0 state 4")
@@ -382,7 +382,7 @@ func TestConfirmMode(t *testing.T) {
 
 	t.Run("report packet predates the mode change", func(t *testing.T) {
 		s := newStream(t)
-		s.store(controllerReport{Mode: 0, State: 4, ErrorCode: 0x25})
+		s.store(richReport{Mode: 0, State: 4, ErrorCode: 0x25})
 		time.Sleep(time.Millisecond)
 		x := newArm(t, s)
 		go func() {
@@ -400,7 +400,7 @@ func TestConfirmMode(t *testing.T) {
 	t.Run("cancelled context", func(t *testing.T) {
 		s := newStream(t)
 		x := newArm(t, s)
-		s.store(controllerReport{Mode: 0})
+		s.store(richReport{Mode: 0})
 		cctx, cancel := context.WithCancel(ctx)
 		cancel()
 		test.That(t, x.confirmMode(cctx, manualMode), test.ShouldBeError, context.Canceled)

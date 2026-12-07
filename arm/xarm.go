@@ -169,8 +169,8 @@ type xArm struct {
 	motion      motion.Service
 	trajGen     mlmodel.Service
 	proxyServer *http.Server
-	// report streams the controller's rich report; nil until NewXArm starts it.
-	report *reportStream
+	// richStream streams the controller's rich report; nil until NewXArm starts it.
+	richStream *richStream
 
 	// below is all configuration things
 	dof    int
@@ -581,7 +581,7 @@ func NewXArm(ctx context.Context, name resource.Name,
 
 	// Started right after the command socket so its first packet arrives while
 	// hardware detection runs.
-	x.report, err = newReportStream(ctx, reportAddr(newConf.Host), logger)
+	x.richStream, err = newRichStream(ctx, richAddr(newConf.Host), logger)
 	if err != nil {
 		return nil, multierr.Combine(err, x.Close(ctx))
 	}

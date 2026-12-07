@@ -405,8 +405,8 @@ func (x *xArm) toggleServos(ctx context.Context, enable bool) error {
 }
 
 // markStateWrite records that a command that can change the controller's mode
-// or state was just sent, so readers of the report stream wait for a packet
-// that arrived after it. Call it whether or not the command succeeded: a
+// or state was just sent, so readers of richStream wait for a packet that
+// arrived after it. Call it whether or not the command succeeded: a
 // failed command may still have been applied.
 func (x *xArm) markStateWrite() {
 	now := time.Now()
@@ -422,14 +422,14 @@ func (x *xArm) lastStateWrite() time.Time {
 	return time.Time{}
 }
 
-// reportAfterStateWrite returns the first report packet received after the
-// last markStateWrite, waiting up to reportConfirmTimeout for it.
-func (x *xArm) reportAfterStateWrite(ctx context.Context) (controllerReport, error) {
-	return x.report.waitForReport(ctx, x.lastStateWrite(), reportConfirmTimeout, nil)
+// reportAfterStateWrite returns the first rich report packet received after the
+// last markStateWrite, waiting up to richConfirmTimeout for it.
+func (x *xArm) reportAfterStateWrite(ctx context.Context) (richReport, error) {
+	return x.richStream.waitForReport(ctx, x.lastStateWrite(), richConfirmTimeout, nil)
 }
 
 // start puts the arm in servo mode, or position mode when direct, ready for
-// motion. It skips the setup when the report stream shows the arm is already
+// motion. It skips the setup when the rich report shows the arm is already
 // there.
 func (x *xArm) start(ctx context.Context, direct bool) error {
 	mode := byte(servoMotionMode)
@@ -448,7 +448,7 @@ func (x *xArm) start(ctx context.Context, direct bool) error {
 }
 
 // setupMotion clears errors, enables the servos and puts the arm in mode with
-// state 0, whatever the report stream says it is in.
+// state 0, whatever the rich report says it is in.
 func (x *xArm) setupMotion(ctx context.Context, mode byte) error {
 	if err := x.checkReadyState(ctx, false); err != nil {
 		return err
@@ -475,27 +475,27 @@ func (x *xArm) setupMotion(ctx context.Context, mode byte) error {
 	return x.confirmMode(ctx, mode)
 }
 
-// confirmMode waits for the report stream to show the controller in mode and
+// confirmMode waits for the rich report to show the controller in mode and
 // ready for motion. The commands that set a mode succeed before the controller
 // has run the mode, so a fault the mode itself triggers only shows up here: it
-// fails if the report shows a controller error, or after reportConfirmTimeout
+// fails if the rich report shows a controller error, or after richConfirmTimeout
 // still shows another mode or an arm that is not ready, such as one whose
 // servos are still disabled after an e-stop.
 //
-// When the stream is unavailable it only warns, since that says nothing about
-// the arm, and the module must keep working without the report port.
+// When richStream is unavailable it only warns, since that says nothing about
+// the arm, and the module must keep working without the rich report port.
 func (x *xArm) confirmMode(ctx context.Context, mode byte) error {
 	since := x.lastStateWrite()
-	r, err := x.report.waitForReport(ctx, since, reportConfirmTimeout, func(r controllerReport) bool {
+	r, err := x.richStream.waitForReport(ctx, since, richConfirmTimeout, func(r richReport) bool {
 		return (r.Mode == mode && r.readyForMotion(x.dof)) || r.ErrorCode != 0
 	})
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if _, streamErr := x.report.latestReport(); streamErr != nil {
+		if _, streamErr := x.richStream.latestReport(); streamErr != nil {
 			x.logger.Warnf("cannot confirm the arm switched to mode %d, controller report unavailable: %v", mode, err)
-			return nil //nolint:nilerr // an unavailable report stream must not fail the mode change
+			return nil //nolint:nilerr // an unavailable rich report must not fail the mode change
 		}
 		// A fault raised and then cleared by a concurrent checkReadyState
 		// leaves the arm stopped with no error code to show, so point at the
@@ -585,7 +585,7 @@ func (x *xArm) exitManualMode(ctx context.Context) error {
 // Close shuts down the arm servos and engages brakes.
 func (x *xArm) Close(ctx context.Context) error {
 	x.manualExit.cancel()
-	x.report.close()
+	x.richStream.close()
 	if x.proxyServer != nil {
 		x.stopProxy()
 	}
@@ -701,7 +701,7 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 	// we ignore a `direct` setting from `extra`.
 	mo.direct = false
 
-	// start() trusts the report stream, which can trail the controller by a packet, so an arm that
+	// start() trusts the rich report, which can trail the controller by a packet, so an arm that
 	// just dropped out of motion-ready (after a rejected stream, a parameter change, etc.) could
 	// silently ignore every setpoint. Check the arm itself, as the unary path does.
 	if err := x.checkReadyState(ctx, true); err != nil {
