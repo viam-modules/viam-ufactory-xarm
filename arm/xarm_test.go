@@ -42,6 +42,24 @@ func TestStreamLimitToleranceRatio(t *testing.T) {
 	test.That(t, err, test.ShouldNotBeNil)
 }
 
+func TestTelemetryConfig(t *testing.T) {
+	t.Setenv("VIAM_MODULE_DATA", "/data/module")
+	cfg := Config{Host: "localhost"}
+	test.That(t, cfg.telemetryEnabled(), test.ShouldBeTrue)
+	test.That(t, cfg.telemetryDir(), test.ShouldEqual, filepath.Join("/data/module", "telemetry"))
+	_, _, err := cfg.Validate("")
+	test.That(t, err, test.ShouldBeNil)
+
+	off := false
+	cfg.TelemetryEnabled = &off
+	cfg.TelemetryOutputPath = "/tmp/xarm"
+	test.That(t, cfg.telemetryEnabled(), test.ShouldBeFalse)
+	test.That(t, cfg.telemetryDir(), test.ShouldEqual, "/tmp/xarm")
+
+	t.Setenv("VIAM_MODULE_DATA", "")
+	test.That(t, (&Config{}).telemetryDir(), test.ShouldBeEmpty)
+}
+
 // armDir returns the absolute path to the arm/ directory containing test data.
 func armDir() string {
 	//nolint:dogsled

@@ -585,6 +585,9 @@ func (x *xArm) exitManualMode(ctx context.Context) error {
 // Close shuts down the arm servos and engages brakes.
 func (x *xArm) Close(ctx context.Context) error {
 	x.manualExit.cancel()
+	// The move logger reads from both streams, so it closes first.
+	x.moveLogger.close()
+	x.rtStream.close()
 	x.richStream.close()
 	if x.proxyServer != nil {
 		x.stopProxy()
@@ -646,12 +649,18 @@ func (x *xArm) internalMoveThroughJointPositions(
 	}
 
 	armRawSteps := positions
+	info := moveInfo{kind: moveKindUnary, mode: moveModeServo, planner: plannerNone, dof: x.dof, moveHZ: mo.moveHZ, waypoints: positions}
+	if mo.direct {
+		// In position mode the controller plans each move itself, at these limits.
+		info.kind, info.mode = moveKindDirect, moveModePosition
+		info.speed, info.acceleration = mo.speed, mo.acceleration
+	}
 	if x.trajGen != nil {
 		curPos, err := x.JointPositions(ctx, nil)
 		if err != nil {
 			return err
 		}
-		trajSteps, err := x.createTrajGenSteps(ctx, curPos, positions)
+		trajSteps, speed, accel, err := x.createTrajGenSteps(ctx, curPos, positions)
 		if err != nil {
 			return err
 		}
@@ -660,6 +669,7 @@ func (x *xArm) internalMoveThroughJointPositions(
 			return nil
 		}
 		armRawSteps = trajSteps
+		info.planner, info.speed, info.acceleration = plannerTrajGen, speed, accel
 	} else if !mo.direct && mo.interpolate {
 		curPos, err := x.JointPositions(ctx, nil)
 		if err != nil {
@@ -669,9 +679,14 @@ func (x *xArm) internalMoveThroughJointPositions(
 		if err != nil {
 			return err
 		}
+		info.planner, info.speed, info.acceleration = plannerRaw, mo.speed, mo.acceleration
 	}
 
-	return x.executeInputs(ctx, armRawSteps, mo)
+	info.steps = armRawSteps
+	mv := x.moveLogger.begin(info)
+	err := x.executeInputs(ctx, armRawSteps, mo, mv)
+	mv.finish(err)
+	return err
 }
 
 // MoveThroughJointPositionsStreamed executes a trajectory that arrives incrementally over a channel,
@@ -690,7 +705,7 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 	batches <-chan []arm.TrajectoryPoint,
 	responses chan<- arm.Response,
 	extra map[string]any,
-) error {
+) (err error) {
 	// Register as the single in-flight operation, as the unary path does. A `Stop` calls `opMgr.New`
 	// again, which cancels the `ctx` returned here and drops us out of the paced wait.
 	ctx, done := x.opMgr.New(ctx)
@@ -712,6 +727,9 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 		return err
 	}
 
+	mv := x.moveLogger.begin(moveInfo{kind: moveKindStreamed, mode: moveModeServo, planner: plannerCaller, dof: x.dof})
+	defer func() { mv.finish(err) }()
+
 	// Point times are relative to the start of the motion; the first point is at t=0. We anchor
 	// wall-clock to the moment we send the point that starts the arm moving and schedule every later
 	// send for `anchor` plus the point's `Time`, which follows the trajectory's own clock rather than
@@ -719,6 +737,9 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 	// because the producer is starving us, sends immediately with no wait; the arm holds its last
 	// setpoint until we catch up. Keeping the arm fed is the caller's contract, not ours to repair.
 	var anchor time.Time
+	// prevTime is the previous point's Time. Each point is sent once the wait for the previous
+	// point ends, so anchor+prevTime is when it is due.
+	var prevTime time.Duration
 	validator := newTrajectoryStreamValidator()
 
 	velLimits, accLimits := streamLimits(x.model, mo, x.conf.streamLimitToleranceRatio())
@@ -741,6 +762,7 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 			}
 			batch = b
 		}
+		received := time.Now()
 
 		for _, p := range batch {
 			if err := validator.validate(p, velLimits, accLimits); err != nil {
@@ -756,6 +778,7 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 			// hardware. `arm.CheckDesiredJointPositions` does a live `JointPositions` read per call, so
 			// it cannot be used per point at this cadence; RDK's unexported `checkDesiredJointPositions`
 			// is the check we want.
+			step := mv.addPoint(p.Positions, p.Time)
 
 			// The validator above guarantees the first point is the t=0 point. Its accelerations are the
 			// only actionable content on it, and the xArm has no interface to command those, so skip it and
@@ -771,13 +794,16 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 				anchor = time.Now()
 			}
 
+			intended := anchor.Add(prevTime)
 			if err := x.sendJointStep(ctx, p.Positions, mo); err != nil {
 				return err
 			}
+			mv.recordSend(sendRecord{step: step, received: received, intended: intended, sent: time.Now()})
 
 			if !utils.SelectContextOrWait(ctx, time.Until(anchor.Add(p.Time))) {
 				return ctx.Err()
 			}
+			prevTime = p.Time
 
 		}
 		// Acknowledge each wire batch. `Response` is empty today, but emitting one per batch exercises
@@ -884,11 +910,13 @@ func (v *trajectoryStreamValidator) validate(p arm.TrajectoryPoint, velLimits, a
 	return nil
 }
 
+// createTrajGenSteps asks the trajectory generator for setpoints through positions, and returns
+// them with the per-joint speed and acceleration it gave the generator as limits.
 func (x *xArm) createTrajGenSteps(
 	ctx context.Context,
 	curPos []referenceframe.Input,
 	positions [][]referenceframe.Input,
-) ([][]referenceframe.Input, error) {
+) (steps [][]referenceframe.Input, speed, accel float64, err error) {
 	nWaypoints := len(positions) + 1
 	waypoints := make([]float64, 0, nWaypoints*x.dof)
 	waypoints = append(waypoints, curPos...)
@@ -897,8 +925,8 @@ func (x *xArm) createTrajGenSteps(
 	}
 
 	x.confLock.Lock()
-	speed := x.speed
-	accel := x.acceleration
+	speed = x.speed
+	accel = x.acceleration
 	x.confLock.Unlock()
 
 	velLimits := make([]float64, x.dof)
@@ -947,19 +975,19 @@ func (x *xArm) createTrajGenSteps(
 		),
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 
 	configsTensor, ok := outMap["configurations_rads"]
 	if !ok {
 		// Service returns an empty map when fewer than 2 distinct waypoints
 		// remain after deduplication -- the arm is already at the goal.
-		return nil, nil
+		return nil, 0, 0, nil
 	}
 	configsData := configsTensor.Data().([]float64)
 	nSamples := configsTensor.Shape()[0]
 	x.logger.Debugf("trajectory generator produced %d samples", nSamples)
-	steps := make([][]referenceframe.Input, nSamples)
+	steps = make([][]referenceframe.Input, nSamples)
 	for i := range nSamples {
 		step := make([]referenceframe.Input, x.dof)
 		for j := range x.dof {
@@ -967,7 +995,7 @@ func (x *xArm) createTrajGenSteps(
 		}
 		steps[i] = step
 	}
-	return steps, nil
+	return steps, speed, accel, nil
 }
 
 func (x *xArm) clampMoveOptions(val, minVal, maxVal float64, name string) float64 {
@@ -1113,20 +1141,28 @@ func (x *xArm) createRawJointSteps(
 	return accelSteps, nil
 }
 
-func (x *xArm) executeInputs(ctx context.Context, rawSteps [][]float64, mo moveOptions) error {
+func (x *xArm) executeInputs(ctx context.Context, rawSteps [][]float64, mo moveOptions, mv *moveRecord) error {
 	if err := x.start(ctx, mo.direct); err != nil {
 		return err
 	}
+	period := time.Duration(1000000./mo.moveHZ) * time.Microsecond
+	var firstSend time.Time
 	// convenience for structuring and sending individual joint steps
 	for stepIdx, step := range rawSteps {
 		loopTimeStart := time.Now()
+		if stepIdx == 0 {
+			firstSend = loopTimeStart
+		}
 
 		if err := x.sendJointStep(ctx, step, mo); err != nil {
 			return err
 		}
+		// Due times count from the first send rather than from each step's own start, so a late
+		// step's lateness carries into the next ones, as it does on the arm.
+		mv.recordSend(sendRecord{step: stepIdx, intended: firstSend.Add(time.Duration(stepIdx) * period), sent: time.Now()})
 
 		if mo.waitAtEnd || (stepIdx+1) < len(rawSteps) {
-			sleepTime := (time.Duration(1000000./mo.moveHZ) * time.Microsecond) - time.Since(loopTimeStart)
+			sleepTime := period - time.Since(loopTimeStart)
 			if sleepTime < 0 {
 				x.logger.Warnf("sleepTime is negative (%v) which means we aren't sending joints fast enough", sleepTime)
 			}

@@ -19,6 +19,7 @@ This module is particularly useful in applications that require an xArm to be op
   - [Error Handling](#error-handling)
   - [Arm State](#arm-state)
   - [DoCommand Reference](#docommand-reference)
+  - [Move Telemetry](#move-telemetry)
   - [UFactory Studio Proxy](#ufactory-studio-proxy)
 - [Gripper payload defaults](#gripper-payload-defaults)
 - [Gripper](#gripper)
@@ -63,6 +64,8 @@ Copy and paste the following attributes into your JSON configuration:
 | `trajectory_generator` | object | Optional | — | Configuration for an external [trajectory generator](#trajectory-generator) ML model service. |
 | `ufactory-studio-proxy` | bool | Optional | `false` | When `true`, starts a local reverse proxy to the arm's UFactory Studio web UI. See [UFactory Studio Proxy](#ufactory-studio-proxy). |
 | `ufactory-studio-proxy-port` | int | Optional | `18333` | Local port for the Studio proxy. |
+| `telemetry_enabled` | bool | Optional | `true` | Writes one [telemetry](#move-telemetry) file per move. Set `false` to turn it off, which also skips the connection to the controller's real-time port. |
+| `telemetry_output_path` | string | Optional | `$VIAM_MODULE_DATA/telemetry` | Directory the telemetry files are written to. |
 
 ### Networking
 
@@ -292,6 +295,23 @@ xArmComponent.DoCommand(ctx, map[string]interface{}{"exit_manual_mode": true})
 > Ensure the arm's payload and mounting orientation are correctly configured in UFACTORY Studio before entering manual mode, or gravity compensation will be inaccurate and the arm may drift. See [Gripper payload defaults](#gripper-payload-defaults) for the payload the module assumes.
 
 Entering manual mode fails if the controller doesn't reach it, and the error says why. Entering it while the arm touches something, such as the table or a fixture, typically raises controller error C37 (Abnormal Motion in Manual Mode): as the arm goes compliant, the contact moves it in a way the controller doesn't expect, so it stops the arm and leaves it stiff. Move the arm clear of the contact and enter manual mode again.
+
+### Move Telemetry
+
+Every move writes one JSON file to `telemetry_output_path`, named `<start time in µs>_<arm name>_<kind>.json`, where kind is `unary`, `direct` or `streamed`. A file holds:
+
+- the move's kind, control mode, planner, outcome, and the speed and acceleration limits it was planned with (`configuration`; absent for streamed moves, which the caller planned);
+- the planned setpoints (`planned_trajectory`), and when each was due and actually sent (`sends`, with `late_us`);
+- the controller's 250 Hz commanded and measured joint data from its real-time port (30000, firmware 2.1.0 or later) in `realtime_samples`, each with the controller error code, warning code and brake and servo masks at that moment;
+- `rt_drops`, samples lost because the module fell behind. Gaps in the real-time data, such as a dropped connection or a controller restart, show as jumps in the samples' controller timestamps (`timestamp_us`).
+
+Samples keep coming for 300 ms after a move ends, to show the arm settling. The keys match the UR module's telemetry files. To plot a file (needs matplotlib):
+
+```sh
+python3 scripts/plot_telemetry.py <file>.json
+```
+
+If the controller has no real-time port, moves still run and their files have no samples.
 
 ### UFactory Studio Proxy
 
