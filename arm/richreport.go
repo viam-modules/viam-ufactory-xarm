@@ -20,10 +20,6 @@ import (
 // connected client; nothing is sent to it. Port 30002 ("rich") carries the
 // most fields, including configuration such as the TCP payload that the
 // command socket on port 502 has no register to read.
-//
-// Names prefixed rich are specific to port 30002. Names prefixed report cover
-// what every report port shares: framing, connection handling and controller
-// states.
 const (
 	defaultRichPort = 30002
 	// reportStaleAfter bounds how old the latest packet may be before readers
