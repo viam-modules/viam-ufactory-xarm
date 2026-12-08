@@ -135,10 +135,10 @@ func TestMoveLogger(t *testing.T) {
 		sendRT(t, ch, rtAt(9000)) // after the move finished, so not kept
 
 		names := waitForTelemetryFiles(t, dir, 1)
-		test.That(t, names[0], test.ShouldEndWith, "_arm_unary.json")
+		test.That(t, names[0], test.ShouldEqual, r.id+"_arm_realtime_trajectory.json")
 		f := readTelemetry(t, filepath.Join(dir, names[0]))
 
-		test.That(t, f.MoveID, test.ShouldNotBeEmpty)
+		test.That(t, f.MoveID, test.ShouldEqual, r.id)
 		test.That(t, f.RobotModel, test.ShouldEqual, "xArm6")
 		test.That(t, f.ResourceName, test.ShouldEqual, "arm")
 		test.That(t, f.Kind, test.ShouldEqual, moveKindUnary)
@@ -226,15 +226,14 @@ func TestMoveLogger(t *testing.T) {
 		second.finish(nil)
 		l.close()
 
-		var got [][]uint64
+		got := map[string][]uint64{}
 		for _, name := range telemetryFiles(t, dir) {
-			var us []uint64
-			for _, smp := range readTelemetry(t, filepath.Join(dir, name)).RealtimeSamples {
-				us = append(us, smp.TimestampUS)
+			f := readTelemetry(t, filepath.Join(dir, name))
+			for _, smp := range f.RealtimeSamples {
+				got[f.MoveID] = append(got[f.MoveID], smp.TimestampUS)
 			}
-			got = append(got, us)
 		}
-		test.That(t, got, test.ShouldResemble, [][]uint64{{1000}, {3000}})
+		test.That(t, got, test.ShouldResemble, map[string][]uint64{first.id: {1000}, second.id: {3000}})
 	})
 
 	t.Run("a slow write holds up neither samples nor the next move", func(t *testing.T) {
@@ -289,7 +288,7 @@ func TestMoveLogger(t *testing.T) {
 
 		names := telemetryFiles(t, dir)
 		test.That(t, len(names), test.ShouldEqual, 1)
-		test.That(t, names[0], test.ShouldEndWith, "_arm_direct.json")
+		test.That(t, readTelemetry(t, filepath.Join(dir, names[0])).Kind, test.ShouldEqual, moveKindDirect)
 		test.That(t, l.begin(unaryInfo()), test.ShouldBeNil)
 	})
 

@@ -74,6 +74,7 @@ type sendRecord struct {
 // remaining fields are guarded by the logger's mutex.
 type moveRecord struct {
 	l         *moveLogger
+	id        string
 	info      moveInfo
 	planTimes []time.Duration
 	sends     []sendRecord
@@ -187,6 +188,7 @@ func (l *moveLogger) begin(info moveInfo) *moveRecord {
 	info.steps = copyPositions(info.steps)
 	r := &moveRecord{
 		l:            l,
+		id:           uuid.NewString(),
 		info:         info,
 		start:        time.Now(),
 		sends:        make([]sendRecord, 0, len(info.steps)),
@@ -329,11 +331,9 @@ func (l *moveLogger) writeAll(records []*moveRecord) {
 	}
 }
 
-// telemetryFileName sorts by start time. Microseconds keep two moves that
-// start in the same millisecond, such as a move that fails at once and its
-// retry, apart.
+// telemetryFileName matches the UR module's file names.
 func (l *moveLogger) telemetryFileName(r *moveRecord) string {
-	return fmt.Sprintf("%016d_%s_%s.json", r.start.UnixMicro(), l.cfg.resourceName, r.info.kind)
+	return fmt.Sprintf("%s_%s_realtime_trajectory.json", r.id, l.cfg.resourceName)
 }
 
 func (l *moveLogger) writeFile(r *moveRecord) error {
@@ -410,7 +410,7 @@ type sampleJSON struct {
 
 func (l *moveLogger) encode(r *moveRecord) telemetryFile {
 	f := telemetryFile{
-		MoveID:            uuid.NewString(),
+		MoveID:            r.id,
 		Timestamp:         r.start.UTC().Format(time.RFC3339Nano),
 		EndTimestamp:      r.end.UTC().Format(time.RFC3339Nano),
 		RobotModel:        l.cfg.armModel,
