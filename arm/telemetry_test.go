@@ -46,12 +46,16 @@ func rtAt(us uint64) rtSample {
 	return s
 }
 
-// sendRT hands samples to the logger and waits until it has routed them.
-func sendRT(t *testing.T, l *moveLogger, ch chan rtSample, samples ...rtSample) {
+// sendRT hands samples to the logger and waits until it has routed them. The
+// logger routes one sample before taking the next, so once it has taken a
+// final barrier sample, every sample before it is routed. The barrier's zero
+// HostRecv predates every move, so the logger drops it.
+func sendRT(t *testing.T, ch chan rtSample, samples ...rtSample) {
 	t.Helper()
 	for _, s := range samples {
 		ch <- s
 	}
+	ch <- rtSample{}
 	deadline := time.Now().Add(2 * time.Second)
 	for len(ch) > 0 {
 		if time.Now().After(deadline) {
@@ -59,13 +63,7 @@ func sendRT(t *testing.T, l *moveLogger, ch chan rtSample, samples ...rtSample) 
 		}
 		time.Sleep(time.Millisecond)
 	}
-	// The channel is empty once the last sample is taken, not once it is
-	// routed; taking the lock waits out a route in progress.
-	l.mu.Lock()
-	//nolint:staticcheck // an empty critical section is the point: it waits for route to release the lock
-	l.mu.Unlock()
 }
-
 
 func telemetryFiles(t *testing.T, dir string) []string {
 	t.Helper()
@@ -127,12 +125,12 @@ func TestMoveLogger(t *testing.T) {
 			intended := start.Add(time.Duration(i) * 10 * time.Millisecond)
 			r.recordSend(sendRecord{step: i, intended: intended, sent: intended.Add(2 * time.Millisecond)})
 		}
-		sendRT(t, l, ch, rtAt(1000), rtAt(5000))
+		sendRT(t, ch, rtAt(1000), rtAt(5000))
 		r.finish(nil)
 		late := rtAt(9000)
-		sendRT(t, l, ch, late)
+		sendRT(t, ch, late)
 		late.HostRecv = time.Now().Add(time.Hour) // after the tail window closes
-		sendRT(t, l, ch, late)
+		sendRT(t, ch, late)
 
 		names := waitForTelemetryFiles(t, dir, 1)
 		test.That(t, names[0], test.ShouldEndWith, "_arm_unary.json")
@@ -215,11 +213,11 @@ func TestMoveLogger(t *testing.T) {
 		t.Cleanup(l.close)
 
 		first := l.begin(unaryInfo())
-		sendRT(t, l, ch, rtAt(1000))
+		sendRT(t, ch, rtAt(1000))
 		first.finish(nil)
-		sendRT(t, l, ch, rtAt(2000))
+		sendRT(t, ch, rtAt(2000))
 		second := l.begin(unaryInfo())
-		sendRT(t, l, ch, rtAt(3000))
+		sendRT(t, ch, rtAt(3000))
 		// The first move is written without waiting out its hour-long tail.
 		waitForTelemetryFiles(t, dir, 1)
 		second.finish(nil)
