@@ -22,14 +22,10 @@ import (
 // Telemetry must never affect motion. The move goroutine only appends to
 // slices it owns; samples are routed, and files written, on the logger's own
 // goroutine.
-const (
-	// telemetryMaxSamples bounds one move's samples, five minutes at 250 Hz,
-	// so a stream that never ends cannot grow without limit.
-	telemetryMaxSamples = 5 * 60 * 250
-	// telemetrySampleBuffer is the real-time channel's capacity, about four
-	// seconds of samples, so routing can stall briefly without drops.
-	telemetrySampleBuffer = 1024
-)
+
+// telemetrySampleBuffer is the real-time channel's capacity, about four
+// seconds of samples, so routing can stall briefly without drops.
+const telemetrySampleBuffer = 1024
 
 type moveKind string
 
@@ -87,8 +83,7 @@ type moveRecord struct {
 	dropsAtStart uint64
 	dropsAtEnd   uint64
 
-	samples   []rtSample
-	truncated int
+	samples []rtSample
 }
 
 type moveLoggerConfig struct {
@@ -280,7 +275,7 @@ func (l *moveLogger) route(smp rtSample) {
 		// current move; they are dropped rather than given to a move that had
 		// not begun.
 		case !smp.HostRecv.Before(r.start):
-			l.add(r, smp)
+			r.samples = append(r.samples, smp)
 		}
 	}
 	ready := l.ended
@@ -289,15 +284,6 @@ func (l *moveLogger) route(smp rtSample) {
 	// Writing after unlocking keeps a slow disk from blocking a move from
 	// beginning or finishing.
 	l.writeAll(ready)
-}
-
-// add appends a sample to r. Called with l.mu held.
-func (l *moveLogger) add(r *moveRecord, s rtSample) {
-	if len(r.samples) >= telemetryMaxSamples {
-		r.truncated++
-		return
-	}
-	r.samples = append(r.samples, s)
 }
 
 // shutdown writes every move that has finished. A move still running is not
@@ -369,8 +355,7 @@ type telemetryFile struct {
 	Sends             []sendJSON    `json:"sends"`
 	RealtimeSamples   []sampleJSON  `json:"realtime_samples"`
 
-	RTDrops          uint64 `json:"rt_drops"`
-	SamplesTruncated int    `json:"samples_truncated,omitempty"`
+	RTDrops uint64 `json:"rt_drops"`
 }
 
 type telemetryLimits struct {
@@ -424,7 +409,6 @@ func (l *moveLogger) encode(r *moveRecord) telemetryFile {
 		Sends:             make([]sendJSON, len(r.sends)),
 		RealtimeSamples:   make([]sampleJSON, len(r.samples)),
 		RTDrops:           r.dropsAtEnd - r.dropsAtStart,
-		SamplesTruncated:  r.truncated,
 	}
 	if r.err != nil {
 		f.Error = r.err.Error()
