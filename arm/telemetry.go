@@ -1,7 +1,6 @@
 package arm
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,18 +23,12 @@ import (
 // slices it owns; samples are routed, and files written, on the logger's own
 // goroutine.
 const (
-	// telemetryTailWindow is how long a move keeps collecting samples after it
-	// ends, to capture the arm settling.
-	telemetryTailWindow = 300 * time.Millisecond
 	// telemetryMaxSamples bounds one move's samples, five minutes at 250 Hz,
 	// so a stream that never ends cannot grow without limit.
 	telemetryMaxSamples = 5 * 60 * 250
 	// telemetrySampleBuffer is the real-time channel's capacity, about four
 	// seconds of samples, so routing can stall briefly without drops.
 	telemetrySampleBuffer = 1024
-	// telemetryFlushInterval is how often ended moves are checked for a
-	// finished tail when no samples are arriving to trigger the check.
-	telemetryFlushInterval = 100 * time.Millisecond
 )
 
 type moveKind string
@@ -89,9 +82,8 @@ type moveRecord struct {
 	sends     []sendRecord
 
 	start        time.Time
-	end          time.Time
-	deadline     time.Time // when the tail closes; zero while the move runs
-	outcome      error
+	end          time.Time // zero while the move runs
+	err          error
 	dropsAtStart uint64
 	dropsAtEnd   uint64
 
@@ -106,14 +98,13 @@ type moveLoggerConfig struct {
 }
 
 // moveLogger writes one telemetry file per move. It reads real-time samples
-// for the life of the arm and collects them for one move at a time: the
-// running move, or the last one during its tail. The arm's operation manager
-// waits for a move's finish before the next move begins, and the next move
-// ends the previous one's tail, so each sample belongs to at most one move.
+// for the life of the arm and collects them for one move at a time, from when
+// it begins until it finishes. The arm's operation manager waits for a move's
+// finish before the next move begins, so each sample belongs to at most one
+// move.
 type moveLogger struct {
-	cfg        moveLoggerConfig
-	logger     logging.Logger
-	tailWindow time.Duration
+	cfg    moveLoggerConfig
+	logger logging.Logger
 
 	src   <-chan rtSample
 	drops func() uint64
@@ -121,9 +112,10 @@ type moveLogger struct {
 	write func(*moveRecord) error
 
 	mu sync.Mutex
-	// cur is the running move, or the last one while its tail is open.
+	// cur is the running move, or the last one until a sample stamped after it
+	// finished arrives or the next move begins.
 	cur *moveRecord
-	// ended holds moves whose tail has closed, for run to write.
+	// ended holds finished moves for run to write.
 	ended  []*moveRecord
 	closed bool
 
@@ -151,13 +143,12 @@ func prepareTelemetryDir(dir string) error {
 // closing the logger.
 func newMoveLogger(cfg moveLoggerConfig, src <-chan rtSample, drops func() uint64, logger logging.Logger) *moveLogger {
 	l := &moveLogger{
-		cfg:        cfg,
-		logger:     logger,
-		tailWindow: telemetryTailWindow,
-		src:        src,
-		drops:      drops,
-		stop:       make(chan struct{}),
-		runDone:    make(chan struct{}),
+		cfg:     cfg,
+		logger:  logger,
+		src:     src,
+		drops:   drops,
+		stop:    make(chan struct{}),
+		runDone: make(chan struct{}),
 	}
 	l.write = l.writeFile
 	return l
@@ -187,31 +178,20 @@ func (l *moveLogger) begin(info moveInfo) *moveRecord {
 	info.waypoints = copyPositions(info.waypoints)
 	info.steps = copyPositions(info.steps)
 	r := &moveRecord{
-		l:     l,
-		info:  info,
-		start: time.Now(),
-		sends: make([]sendRecord, 0, len(info.steps)),
+		l:            l,
+		info:         info,
+		start:        time.Now(),
+		sends:        make([]sendRecord, 0, len(info.steps)),
+		dropsAtStart: l.drops(),
 	}
-	if info.moveHZ > 0 {
-		expected := int(float64(len(info.steps))/info.moveHZ*250) + 128
-		r.samples = make([]rtSample, 0, min(expected, telemetryMaxSamples))
-	}
-	r.dropsAtStart = l.drops()
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.closed {
 		return nil
 	}
-	if prev := l.cur; prev != nil {
-		if prev.deadline.IsZero() {
-			// Its goroutine may still be appending sends, which writing must not
-			// read concurrently.
-			l.logger.Debugf("a move began while another was running; not writing the earlier move's telemetry")
-		} else {
-			prev.deadline = r.start
-			l.ended = append(l.ended, prev)
-		}
+	if l.cur != nil {
+		l.ended = append(l.ended, l.cur)
 	}
 	l.cur = r
 	return r
@@ -223,15 +203,9 @@ func copyPositions(in [][]float64) [][]float64 {
 	if len(in) == 0 {
 		return nil
 	}
-	n := 0
-	for _, p := range in {
-		n += len(p)
-	}
-	flat := make([]float64, 0, n)
 	out := make([][]float64, len(in))
 	for i, p := range in {
-		flat = append(flat, p...)
-		out[i] = flat[len(flat)-len(p):]
+		out[i] = slices.Clone(p)
 	}
 	return out
 }
@@ -255,10 +229,10 @@ func (r *moveRecord) addPoint(positions []float64, t time.Duration) int {
 	return len(r.info.steps) - 1
 }
 
-// finish ends the move. The record keeps collecting samples for the tail
-// window, or until the next move begins, then the logger writes it. Safe to
-// call on a nil record.
-func (r *moveRecord) finish(outcome error) {
+// finish ends the move with the error it returned, if any. The logger writes
+// it once a sample stamped after now arrives, the next move begins, or the
+// logger closes. Safe to call on a nil record.
+func (r *moveRecord) finish(err error) {
 	if r == nil {
 		return
 	}
@@ -267,19 +241,17 @@ func (r *moveRecord) finish(outcome error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.cur != r {
-		// The logger closed, or another move began, while this one ran.
+		// The logger closed while this move ran.
 		return
 	}
-	r.end, r.outcome, r.deadline = now, outcome, now.Add(l.tailWindow)
+	r.end, r.err = now, err
 }
 
-// run routes samples to the current move, and writes each move's file once
-// its tail has closed. While a file is being written,
-// samples wait in the source channel, which holds seconds of them.
+// run routes samples to the current move, and writes each finished move's
+// file. While a file is being written, samples wait in the source channel,
+// which holds seconds of them.
 func (l *moveLogger) run() {
 	defer close(l.runDone)
-	tick := time.NewTicker(telemetryFlushInterval)
-	defer tick.Stop()
 	for {
 		select {
 		case smp, ok := <-l.src:
@@ -291,23 +263,32 @@ func (l *moveLogger) run() {
 		case <-l.stop:
 			l.shutdown()
 			return
-		case now := <-tick.C:
-			l.flushExpired(now)
 		}
 	}
 }
 
 func (l *moveLogger) route(smp rtSample) {
 	l.mu.Lock()
-	// Samples that waited in the channel during a write can predate the
-	// current move; they are dropped rather than given to a move that had not
-	// begun.
-	if r := l.cur; r != nil && !smp.HostRecv.Before(r.start) &&
-		(r.deadline.IsZero() || smp.HostRecv.Before(r.deadline)) {
-		l.add(r, smp)
+	if r := l.cur; r != nil {
+		switch {
+		case !r.end.IsZero() && !smp.HostRecv.Before(r.end):
+			// Samples arrive in the order they were stamped, so every one from
+			// before the move ended has been routed.
+			l.ended = append(l.ended, r)
+			l.cur = nil
+		// Samples that waited in the channel during a write can predate the
+		// current move; they are dropped rather than given to a move that had
+		// not begun.
+		case !smp.HostRecv.Before(r.start):
+			l.add(r, smp)
+		}
 	}
+	ready := l.ended
+	l.ended = nil
 	l.mu.Unlock()
-	l.flushExpired(time.Now())
+	// Writing after unlocking keeps a slow disk from blocking a move from
+	// beginning or finishing.
+	l.writeAll(ready)
 }
 
 // add appends a sample to r. Called with l.mu held.
@@ -319,30 +300,15 @@ func (l *moveLogger) add(r *moveRecord, s rtSample) {
 	r.samples = append(r.samples, s)
 }
 
-// flushExpired writes every move whose tail has closed. It writes after
-// releasing l.mu, so a slow disk never blocks a move from beginning or
-// finishing.
-func (l *moveLogger) flushExpired(now time.Time) {
-	l.mu.Lock()
-	if r := l.cur; r != nil && !r.deadline.IsZero() && !now.Before(r.deadline) {
-		l.ended = append(l.ended, r)
-		l.cur = nil
-	}
-	ready := l.ended
-	l.ended = nil
-	l.mu.Unlock()
-	l.writeAll(ready)
-}
-
-// shutdown writes every move that has ended, without waiting out its tail. A
-// move still running is not written: its goroutine may still be appending
-// sends, which writing must not read concurrently.
+// shutdown writes every move that has finished. A move still running is not
+// written: its goroutine may still be appending sends, which writing must not
+// read concurrently.
 func (l *moveLogger) shutdown() {
 	l.mu.Lock()
 	l.closed = true
 	pending := l.ended
 	if r := l.cur; r != nil {
-		if r.deadline.IsZero() {
+		if r.end.IsZero() {
 			l.logger.Debugf("not writing telemetry for a move still running at close")
 		} else {
 			pending = append(pending, r)
@@ -396,7 +362,6 @@ type telemetryFile struct {
 	// Configuration holds the limits the move was planned with; it is absent
 	// when no limits of ours shaped the move.
 	Configuration *telemetryLimits `json:"configuration,omitempty"`
-	Outcome       string           `json:"outcome"`
 	Error         string           `json:"error,omitempty"`
 
 	Waypoints         [][]float64   `json:"waypoints_rad,omitempty"`
@@ -454,7 +419,6 @@ func (l *moveLogger) encode(r *moveRecord) telemetryFile {
 		ResourceName:      l.cfg.resourceName,
 		Kind:              r.info.kind,
 		Planner:           r.info.planner,
-		Outcome:           "ok",
 		Waypoints:         r.info.waypoints,
 		PlannedTrajectory: make([]plannedJSON, len(r.info.steps)),
 		Sends:             make([]sendJSON, len(r.sends)),
@@ -462,12 +426,8 @@ func (l *moveLogger) encode(r *moveRecord) telemetryFile {
 		RTDrops:           r.dropsAtEnd - r.dropsAtStart,
 		SamplesTruncated:  r.truncated,
 	}
-	switch {
-	case r.outcome == nil:
-	case errors.Is(r.outcome, context.Canceled):
-		f.Outcome, f.Error = "cancelled", r.outcome.Error()
-	default:
-		f.Outcome, f.Error = "error", r.outcome.Error()
+	if r.err != nil {
+		f.Error = r.err.Error()
 	}
 	if r.info.speed > 0 && r.info.acceleration > 0 {
 		f.Configuration = &telemetryLimits{

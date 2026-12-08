@@ -16,7 +16,7 @@ import (
 )
 
 // newTestMoveLogger returns an unstarted logger fed from the returned channel
-// instead of a real-time connection, with a short tail window.
+// instead of a real-time connection.
 func newTestMoveLogger(t *testing.T, cfg moveLoggerConfig) (*moveLogger, chan rtSample) {
 	t.Helper()
 	if cfg.dir == "" {
@@ -25,7 +25,6 @@ func newTestMoveLogger(t *testing.T, cfg moveLoggerConfig) (*moveLogger, chan rt
 	cfg.resourceName, cfg.armModel = "arm", "xArm6"
 	ch := make(chan rtSample, 64)
 	l := newMoveLogger(cfg, ch, func() uint64 { return 0 }, logging.NewTestLogger(t))
-	l.tailWindow = 200 * time.Millisecond
 	return l, ch
 }
 
@@ -127,10 +126,7 @@ func TestMoveLogger(t *testing.T) {
 		}
 		sendRT(t, ch, rtAt(1000), rtAt(5000))
 		r.finish(nil)
-		late := rtAt(9000)
-		sendRT(t, ch, late)
-		late.HostRecv = time.Now().Add(time.Hour) // after the tail window closes
-		sendRT(t, ch, late)
+		sendRT(t, ch, rtAt(9000)) // after the move finished, so not kept
 
 		names := waitForTelemetryFiles(t, dir, 1)
 		test.That(t, names[0], test.ShouldEndWith, "_arm_unary.json")
@@ -141,7 +137,6 @@ func TestMoveLogger(t *testing.T) {
 		test.That(t, f.ResourceName, test.ShouldEqual, "arm")
 		test.That(t, f.Kind, test.ShouldEqual, moveKindUnary)
 		test.That(t, f.Planner, test.ShouldEqual, "raw")
-		test.That(t, f.Outcome, test.ShouldEqual, "ok")
 		test.That(t, f.Error, test.ShouldBeEmpty)
 		test.That(t, f.Configuration, test.ShouldNotBeNil)
 		test.That(t, f.Configuration.MaxVelocity, test.ShouldResemble, []float64{1, 1, 1, 1, 1, 1})
@@ -158,9 +153,9 @@ func TestMoveLogger(t *testing.T) {
 		test.That(t, f.Sends[2].SentUS, test.ShouldEqual, 22000)
 		test.That(t, f.Sends[2].ReceivedUS, test.ShouldBeNil)
 
-		test.That(t, len(f.RealtimeSamples), test.ShouldEqual, 3)
-		s := f.RealtimeSamples[2]
-		test.That(t, s.TimestampUS, test.ShouldEqual, 9000)
+		test.That(t, len(f.RealtimeSamples), test.ShouldEqual, 2)
+		s := f.RealtimeSamples[1]
+		test.That(t, s.TimestampUS, test.ShouldEqual, 5000)
 		test.That(t, s.HostRecvUS, test.ShouldBeGreaterThan, 0)
 		test.That(t, s.Positions, test.ShouldResemble, []float32{0, 1, 2, 3, 4, 5})
 		test.That(t, s.TargetPositions[5], test.ShouldEqual, 5.5)
@@ -177,8 +172,9 @@ func TestMoveLogger(t *testing.T) {
 		test.That(t, step, test.ShouldEqual, 1)
 		r.recordSend(sendRecord{step: step, received: received, intended: received, sent: received})
 		r.finish(nil)
+		l.close()
 
-		f := readTelemetry(t, filepath.Join(dir, waitForTelemetryFiles(t, dir, 1)[0]))
+		f := readTelemetry(t, filepath.Join(dir, telemetryFiles(t, dir)[0]))
 		test.That(t, f.Kind, test.ShouldEqual, moveKindStreamed)
 		test.That(t, f.Planner, test.ShouldEqual, "caller")
 		test.That(t, f.Configuration, test.ShouldBeNil)
@@ -188,37 +184,38 @@ func TestMoveLogger(t *testing.T) {
 		test.That(t, f.Sends[0].ReceivedUS, test.ShouldNotBeNil)
 	})
 
-	t.Run("outcome", func(t *testing.T) {
-		for _, c := range []struct {
-			err     error
-			outcome string
-		}{
-			{context.Canceled, "cancelled"},
-			{errors.New("servo error"), "error"},
-		} {
-			dir := t.TempDir()
-			l, _ := startTestMoveLogger(t, moveLoggerConfig{dir: dir})
-			l.begin(unaryInfo()).finish(c.err)
-			f := readTelemetry(t, filepath.Join(dir, waitForTelemetryFiles(t, dir, 1)[0]))
-			test.That(t, f.Outcome, test.ShouldEqual, c.outcome)
-			test.That(t, f.Error, test.ShouldEqual, c.err.Error())
-		}
+	t.Run("records the move's error", func(t *testing.T) {
+		dir := t.TempDir()
+		l, _ := startTestMoveLogger(t, moveLoggerConfig{dir: dir})
+		l.begin(unaryInfo()).finish(errors.New("servo error"))
+		l.close()
+		f := readTelemetry(t, filepath.Join(dir, telemetryFiles(t, dir)[0]))
+		test.That(t, f.Error, test.ShouldEqual, "servo error")
 	})
 
-	t.Run("the next move ends the previous move's tail", func(t *testing.T) {
+	t.Run("a sample from after the move finished writes it", func(t *testing.T) {
 		dir := t.TempDir()
-		l, ch := newTestMoveLogger(t, moveLoggerConfig{dir: dir})
-		l.tailWindow = time.Hour
-		l.start()
-		t.Cleanup(l.close)
+		l, ch := startTestMoveLogger(t, moveLoggerConfig{dir: dir})
+
+		r := l.begin(unaryInfo())
+		sendRT(t, ch, rtAt(1000))
+		r.finish(nil)
+		sendRT(t, ch, rtAt(2000))
+
+		f := readTelemetry(t, filepath.Join(dir, waitForTelemetryFiles(t, dir, 1)[0]))
+		test.That(t, len(f.RealtimeSamples), test.ShouldEqual, 1)
+		test.That(t, f.RealtimeSamples[0].TimestampUS, test.ShouldEqual, 1000)
+	})
+
+	t.Run("the next move writes the previous one", func(t *testing.T) {
+		dir := t.TempDir()
+		l, ch := startTestMoveLogger(t, moveLoggerConfig{dir: dir})
 
 		first := l.begin(unaryInfo())
 		sendRT(t, ch, rtAt(1000))
 		first.finish(nil)
-		sendRT(t, ch, rtAt(2000))
 		second := l.begin(unaryInfo())
 		sendRT(t, ch, rtAt(3000))
-		// The first move is written without waiting out its hour-long tail.
 		waitForTelemetryFiles(t, dir, 1)
 		second.finish(nil)
 		l.close()
@@ -231,7 +228,7 @@ func TestMoveLogger(t *testing.T) {
 			}
 			got = append(got, us)
 		}
-		test.That(t, got, test.ShouldResemble, [][]uint64{{1000, 2000}, {3000}})
+		test.That(t, got, test.ShouldResemble, [][]uint64{{1000}, {3000}})
 	})
 
 	t.Run("a slow write holds samples and loses no move", func(t *testing.T) {
@@ -248,6 +245,8 @@ func TestMoveLogger(t *testing.T) {
 
 		first := l.begin(unaryInfo())
 		first.finish(nil)
+		// A sample stamped after the first move finished gets it written.
+		ch <- rtAt(0)
 		<-started // the first write is stuck
 		// The logger is busy writing, so samples wait in the channel for it,
 		// including these that arrived before the next move began.
@@ -287,10 +286,9 @@ func TestMoveLogger(t *testing.T) {
 		test.That(t, written, test.ShouldResemble, []*moveRecord{first, second})
 	})
 
-	t.Run("close writes an ended move without waiting out its tail", func(t *testing.T) {
+	t.Run("close writes a finished move", func(t *testing.T) {
 		dir := t.TempDir()
 		l, _ := newTestMoveLogger(t, moveLoggerConfig{dir: dir})
-		l.tailWindow = time.Hour
 		l.start()
 
 		l.begin(moveInfo{kind: moveKindDirect, dof: 6}).finish(nil)
@@ -311,20 +309,6 @@ func TestMoveLogger(t *testing.T) {
 		test.That(t, telemetryFiles(t, dir), test.ShouldBeEmpty)
 	})
 
-	t.Run("a move that begins while another runs replaces it", func(t *testing.T) {
-		dir := t.TempDir()
-		l, _ := startTestMoveLogger(t, moveLoggerConfig{dir: dir})
-		replaced := l.begin(unaryInfo())
-		next := l.begin(moveInfo{kind: moveKindDirect, dof: 6})
-		replaced.finish(nil)
-		next.finish(nil)
-		l.close()
-
-		names := telemetryFiles(t, dir)
-		test.That(t, len(names), test.ShouldEqual, 1)
-		test.That(t, names[0], test.ShouldEndWith, "_arm_direct.json")
-	})
-
 	t.Run("nil logger and record", func(t *testing.T) {
 		var l *moveLogger
 		r := l.begin(unaryInfo())
@@ -338,7 +322,6 @@ func TestMoveLogger(t *testing.T) {
 	t.Run("stops when its source closes", func(t *testing.T) {
 		dir := t.TempDir()
 		l, ch := newTestMoveLogger(t, moveLoggerConfig{dir: dir})
-		l.tailWindow = time.Hour
 		l.start()
 
 		l.begin(unaryInfo()).finish(nil)
@@ -390,7 +373,8 @@ func TestMoveLogger(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 		}
 		r.finish(nil)
-		f := readTelemetry(t, filepath.Join(dir, waitForTelemetryFiles(t, dir, 1)[0]))
+		l.close()
+		f := readTelemetry(t, filepath.Join(dir, telemetryFiles(t, dir)[0]))
 		test.That(t, len(f.RealtimeSamples), test.ShouldEqual, len(pkts))
 		test.That(t, f.RealtimeSamples[0].TimestampUS, test.ShouldEqual, 1000)
 	})

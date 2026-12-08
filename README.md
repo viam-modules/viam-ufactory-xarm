@@ -300,14 +300,14 @@ Entering manual mode fails if the controller doesn't reach it, and the error say
 
 Every move writes one JSON file to `telemetry_output_path`, named `<start time in µs>_<arm name>_<kind>.json`, where kind is `unary`, `direct` or `streamed`. A file holds:
 
-- the move's kind, planner, outcome, and the speed and acceleration limits it was planned with (`configuration`; absent for streamed moves, which the caller planned);
+- the move's kind, planner, error if it failed, and the speed and acceleration limits it was planned with (`configuration`; absent for streamed moves, which the caller planned);
 - the planned setpoints (`planned_trajectory`), and when each was due and actually sent (`sends`: `intended_us` and `sent_us`, so `sent_us − intended_us` is how late a send was);
 - the controller's 250 Hz commanded and measured joint data from its real-time port (30000, firmware 2.1.0 or later) in `realtime_samples`;
 - `rt_drops`, samples lost because the module fell behind. Gaps in the real-time data, such as a dropped connection or a controller restart, show as jumps in the samples' controller timestamps (`timestamp_us`).
 
-Samples keep coming for 300 ms after a move ends, or until the next move begins, to show the arm settling. The keys match the UR module's telemetry files.
+Samples cover each move from when it begins until it returns. The keys match the UR module's telemetry files.
 
-If the controller has no real-time port, moves still run and their files have no samples.
+If the controller has no real-time port, moves still run and their files have no samples. Without samples to show a move is over, each file is written when the next move begins or the module stops.
 
 ### UFactory Studio Proxy
 
