@@ -16,9 +16,8 @@ import (
 )
 
 // Port 30002 ("rich") carries the most fields of any report port, including
-// configuration such as the TCP payload that the command socket on port 502
-// has no register to read. The module's control path reads it, so the arm
-// does not configure without it.
+// configuration such as the TCP payload that port 502 has no register for. The
+// control path needs it, so the arm does not configure without it.
 const (
 	defaultRichPort = 30002
 	// richFirstTimeout bounds how long startup waits for the first packet on
@@ -264,9 +263,8 @@ func (s *richStream) tcpLoad() (reportedTCPLoad, error) {
 	return r.TCPLoad, nil
 }
 
-// decodeRich parses a rich report packet, length prefix included. It rejects the same
-// out-of-range values the Python SDK does, since those mean a misframed or
-// corrupt packet rather than a real controller state.
+// decodeRich parses a rich report packet, length prefix included. Like the
+// Python SDK it rejects out-of-range values, which mean a misframed packet.
 func decodeRich(pkt []byte) (richReport, error) {
 	if len(pkt) < richMinLength {
 		return richReport{}, fmt.Errorf("report is %d bytes, need at least %d", len(pkt), richMinLength)
