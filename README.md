@@ -307,7 +307,7 @@ Every move writes one JSON file to `telemetry_output_path`, named `<start time i
 
 Samples cover each move from when it begins until it returns. The keys match the UR module's telemetry files.
 
-If the controller has no real-time port, moves still run and their files have no samples. Without samples to show a move is over, each file is written when the next move begins or the module stops.
+A move only gets a file while the real-time port is sending samples. On a controller without the port, or when no sample has arrived for 2 seconds, moves run without telemetry.
 
 ### UFactory Studio Proxy
 

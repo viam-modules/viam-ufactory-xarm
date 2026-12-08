@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -20,8 +21,8 @@ import (
 // realtime_trajectory files, so the same tools read both.
 //
 // Telemetry must never affect motion. The move goroutine only appends to
-// slices it owns; samples are routed, and files written, on the logger's own
-// goroutine.
+// slices it owns; samples are routed on the logger's own goroutine, and each
+// file is written on a goroutine of its own.
 
 // telemetrySampleBuffer is the real-time channel's capacity, about four
 // seconds of samples, so routing can stall briefly without drops.
@@ -105,6 +106,9 @@ type moveLogger struct {
 	drops func() uint64
 	// write persists a finished record; a field so tests can stall it.
 	write func(*moveRecord) error
+	// lastSample is when run last took a sample, in Unix nanoseconds. begin
+	// reads it without the lock.
+	lastSample atomic.Int64
 
 	mu sync.Mutex
 	// cur is the running move, or the last one until a sample stamped after it
@@ -117,6 +121,7 @@ type moveLogger struct {
 	stop     chan struct{}
 	stopOnce sync.Once
 	runDone  chan struct{} // closed when run returns
+	writing  sync.WaitGroup
 }
 
 // prepareTelemetryDir creates the telemetry output directory. It fails when
@@ -161,13 +166,21 @@ func (l *moveLogger) close() {
 	}
 	l.stopOnce.Do(func() { close(l.stop) })
 	<-l.runDone
+	l.writing.Wait()
 }
 
 // begin starts recording a move and returns its record, or nil when the
-// logger is nil or closed. Every moveRecord method is safe on nil, so motion
-// code needs no checks.
+// logger is nil or closed, or no real-time sample has arrived for
+// reportStaleAfter. Every moveRecord method is safe on nil, so motion code
+// needs no checks.
 func (l *moveLogger) begin(info moveInfo) *moveRecord {
 	if l == nil {
+		return nil
+	}
+	// Without samples a file would show only what was sent, not what the arm
+	// did, and with no sample to close the move out it would wait in memory
+	// until the logger closes.
+	if time.Since(time.Unix(0, l.lastSample.Load())) > reportStaleAfter {
 		return nil
 	}
 	info.waypoints = copyPositions(info.waypoints)
@@ -242,9 +255,8 @@ func (r *moveRecord) finish(err error) {
 	r.end, r.err = now, err
 }
 
-// run routes samples to the current move, and writes each finished move's
-// file. While a file is being written, samples wait in the source channel,
-// which holds seconds of them.
+// run routes samples to the current move and starts writing each finished
+// move's file.
 func (l *moveLogger) run() {
 	defer close(l.runDone)
 	for {
@@ -263,6 +275,7 @@ func (l *moveLogger) run() {
 }
 
 func (l *moveLogger) route(smp rtSample) {
+	l.lastSample.Store(time.Now().UnixNano())
 	l.mu.Lock()
 	if r := l.cur; r != nil {
 		switch {
@@ -271,9 +284,8 @@ func (l *moveLogger) route(smp rtSample) {
 			// before the move ended has been routed.
 			l.ended = append(l.ended, r)
 			l.cur = nil
-		// Samples that waited in the channel during a write can predate the
-		// current move; they are dropped rather than given to a move that had
-		// not begun.
+		// A sample still in the channel when the current move began predates
+		// it, and is dropped rather than given to a move that had not begun.
 		case !smp.HostRecv.Before(r.start):
 			r.samples = append(r.samples, smp)
 		}
@@ -281,8 +293,6 @@ func (l *moveLogger) route(smp rtSample) {
 	ready := l.ended
 	l.ended = nil
 	l.mu.Unlock()
-	// Writing after unlocking keeps a slow disk from blocking a move from
-	// beginning or finishing.
 	l.writeAll(ready)
 }
 
@@ -306,13 +316,16 @@ func (l *moveLogger) shutdown() {
 }
 
 // writeAll writes records that the logger no longer holds, so nothing else
-// reads them.
+// reads them. Each is written on its own goroutine, so a slow disk never stops
+// samples being routed.
 func (l *moveLogger) writeAll(records []*moveRecord) {
 	for _, r := range records {
 		r.dropsAtEnd = l.drops()
-		if err := l.write(r); err != nil {
-			l.logger.Warnf("writing move telemetry: %v", err)
-		}
+		l.writing.Go(func() {
+			if err := l.write(r); err != nil {
+				l.logger.Warnf("writing move telemetry: %v", err)
+			}
+		})
 	}
 }
 

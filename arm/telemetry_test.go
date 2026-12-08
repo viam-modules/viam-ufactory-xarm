@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,11 +29,14 @@ func newTestMoveLogger(t *testing.T, cfg moveLoggerConfig) (*moveLogger, chan rt
 	return l, ch
 }
 
+// startTestMoveLogger returns a running logger that has taken a sample, so
+// moves begun on it are recorded.
 func startTestMoveLogger(t *testing.T, cfg moveLoggerConfig) (*moveLogger, chan rtSample) {
 	t.Helper()
 	l, ch := newTestMoveLogger(t, cfg)
 	l.start()
 	t.Cleanup(l.close)
+	sendRT(t, ch, rtSample{})
 	return l, ch
 }
 
@@ -124,7 +128,9 @@ func TestMoveLogger(t *testing.T) {
 			intended := start.Add(time.Duration(i) * 10 * time.Millisecond)
 			r.recordSend(sendRecord{step: i, intended: intended, sent: intended.Add(2 * time.Millisecond)})
 		}
-		sendRT(t, ch, rtAt(1000), rtAt(5000))
+		later := rtAt(5000)
+		later.HostRecv = start.Add(5 * time.Millisecond)
+		sendRT(t, ch, rtAt(1000), later)
 		r.finish(nil)
 		sendRT(t, ch, rtAt(9000)) // after the move finished, so not kept
 
@@ -156,7 +162,7 @@ func TestMoveLogger(t *testing.T) {
 		test.That(t, len(f.RealtimeSamples), test.ShouldEqual, 2)
 		s := f.RealtimeSamples[1]
 		test.That(t, s.TimestampUS, test.ShouldEqual, 5000)
-		test.That(t, s.HostRecvUS, test.ShouldBeGreaterThan, 0)
+		test.That(t, s.HostRecvUS, test.ShouldEqual, 5000)
 		test.That(t, s.Positions, test.ShouldResemble, []float32{0, 1, 2, 3, 4, 5})
 		test.That(t, s.TargetPositions[5], test.ShouldEqual, 5.5)
 	})
@@ -231,65 +237,52 @@ func TestMoveLogger(t *testing.T) {
 		test.That(t, got, test.ShouldResemble, [][]uint64{{1000}, {3000}})
 	})
 
-	t.Run("a slow write holds samples and loses no move", func(t *testing.T) {
+	t.Run("a slow write holds up neither samples nor the next move", func(t *testing.T) {
 		l, ch := newTestMoveLogger(t, moveLoggerConfig{})
-		started, release := make(chan struct{}, 3), make(chan struct{})
+		started, release := make(chan struct{}, 2), make(chan struct{})
+		var mu sync.Mutex
 		var written []*moveRecord
 		l.write = func(r *moveRecord) error {
 			started <- struct{}{}
 			<-release
+			mu.Lock()
+			defer mu.Unlock()
 			written = append(written, r)
 			return nil
 		}
 		l.start()
+		sendRT(t, ch, rtSample{})
 
 		first := l.begin(unaryInfo())
 		first.finish(nil)
 		// A sample stamped after the first move finished gets it written.
-		ch <- rtAt(0)
+		sendRT(t, ch, rtAt(0))
 		<-started // the first write is stuck
-		// The logger is busy writing, so samples wait in the channel for it,
-		// including these that arrived before the next move began.
-		for i := range 5 {
-			early := rtAt(uint64(100 * (i + 1)))
-			early.HostRecv = early.HostRecv.Add(-time.Second)
-			ch <- early
-		}
-		second := l.begin(unaryInfo())
-		for i := range 10 {
-			ch <- rtAt(uint64(1000 + 4000*i))
-		}
-		close(release)
 
-		deadline := time.Now().Add(2 * time.Second)
-		for {
-			l.mu.Lock()
-			n := len(second.samples)
-			var firstUS uint64
-			if n > 0 {
-				firstUS = second.samples[0].ControllerUS
-			}
-			l.mu.Unlock()
-			if n >= 10 {
-				test.That(t, n, test.ShouldEqual, 10)
-				test.That(t, firstUS, test.ShouldEqual, 1000)
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatalf("second move collected %d samples, want 10", n)
-			}
-			time.Sleep(5 * time.Millisecond)
-		}
+		second := l.begin(unaryInfo())
+		test.That(t, second, test.ShouldNotBeNil)
+		sendRT(t, ch, rtAt(1000), rtAt(5000), rtAt(9000))
+		l.mu.Lock()
+		n := len(second.samples)
+		l.mu.Unlock()
+		test.That(t, n, test.ShouldEqual, 3)
+
+		close(release)
 		second.finish(nil)
 		l.close()
-		// close waited for run to exit, so written is settled.
-		test.That(t, written, test.ShouldResemble, []*moveRecord{first, second})
+		// close waited for the writes, so written is settled.
+		mu.Lock()
+		defer mu.Unlock()
+		test.That(t, len(written), test.ShouldEqual, 2)
+		test.That(t, written, test.ShouldContain, first)
+		test.That(t, written, test.ShouldContain, second)
 	})
 
 	t.Run("close writes a finished move", func(t *testing.T) {
 		dir := t.TempDir()
-		l, _ := newTestMoveLogger(t, moveLoggerConfig{dir: dir})
+		l, ch := newTestMoveLogger(t, moveLoggerConfig{dir: dir})
 		l.start()
+		sendRT(t, ch, rtSample{})
 
 		l.begin(moveInfo{kind: moveKindDirect, dof: 6}).finish(nil)
 		l.close()
@@ -309,6 +302,19 @@ func TestMoveLogger(t *testing.T) {
 		test.That(t, telemetryFiles(t, dir), test.ShouldBeEmpty)
 	})
 
+	t.Run("skips moves while no samples arrive", func(t *testing.T) {
+		dir := t.TempDir()
+		l, ch := newTestMoveLogger(t, moveLoggerConfig{dir: dir})
+		l.start()
+		t.Cleanup(l.close)
+
+		test.That(t, l.begin(unaryInfo()), test.ShouldBeNil)
+		sendRT(t, ch, rtSample{})
+		test.That(t, l.begin(unaryInfo()), test.ShouldNotBeNil)
+		l.lastSample.Store(time.Now().Add(-reportStaleAfter - time.Second).UnixNano())
+		test.That(t, l.begin(unaryInfo()), test.ShouldBeNil)
+	})
+
 	t.Run("nil logger and record", func(t *testing.T) {
 		var l *moveLogger
 		r := l.begin(unaryInfo())
@@ -323,6 +329,7 @@ func TestMoveLogger(t *testing.T) {
 		dir := t.TempDir()
 		l, ch := newTestMoveLogger(t, moveLoggerConfig{dir: dir})
 		l.start()
+		sendRT(t, ch, rtSample{})
 
 		l.begin(unaryInfo()).finish(nil)
 		close(ch)
@@ -346,9 +353,9 @@ func TestMoveLogger(t *testing.T) {
 	t.Run("reads the real-time port", func(t *testing.T) {
 		dir := t.TempDir()
 		pkts, _ := rtPackets(20)
-		// The first connection closes at once, so the packets arrive on the
-		// reconnect, after the move has begun.
-		srv := newFakeReportServer(t, nil, pkts)
+		// The first connection's one packet lets a move begin; the rest arrive
+		// on the reconnect, half a second later, after the move has begun.
+		srv := newFakeReportServer(t, pkts[:1], pkts[1:])
 		logger := logging.NewTestLogger(t)
 		rt := newRTStream(context.Background(), srv.ln.Addr().String(), telemetrySampleBuffer, logger)
 		t.Cleanup(rt.close)
@@ -358,24 +365,32 @@ func TestMoveLogger(t *testing.T) {
 		l.start()
 		t.Cleanup(l.close)
 
-		r := l.begin(unaryInfo())
 		deadline := time.Now().Add(3 * time.Second)
+		r := l.begin(unaryInfo())
+		for r == nil {
+			if time.Now().After(deadline) {
+				t.Fatal("no move began: the logger took no sample")
+			}
+			time.Sleep(5 * time.Millisecond)
+			r = l.begin(unaryInfo())
+		}
+		want := len(pkts) - 1
 		for {
 			l.mu.Lock()
 			n := len(r.samples)
 			l.mu.Unlock()
-			if n == len(pkts) {
+			if n == want {
 				break
 			}
 			if time.Now().After(deadline) {
-				t.Fatalf("move collected %d samples, want %d", n, len(pkts))
+				t.Fatalf("move collected %d samples, want %d", n, want)
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
 		r.finish(nil)
 		l.close()
 		f := readTelemetry(t, filepath.Join(dir, telemetryFiles(t, dir)[0]))
-		test.That(t, len(f.RealtimeSamples), test.ShouldEqual, len(pkts))
-		test.That(t, f.RealtimeSamples[0].TimestampUS, test.ShouldEqual, 1000)
+		test.That(t, len(f.RealtimeSamples), test.ShouldEqual, want)
+		test.That(t, f.RealtimeSamples[0].TimestampUS, test.ShouldEqual, 5000)
 	})
 }
