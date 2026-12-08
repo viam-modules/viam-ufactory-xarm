@@ -172,11 +172,9 @@ type xArm struct {
 	proxyServer *http.Server
 	// richStream streams the controller's rich report; nil until NewXArm starts it.
 	richStream *richStream
-	// rtStream streams the controller's real-time report for moveLogger; nil
-	// when telemetry is off.
-	rtStream *rtStream
-	// moveLogger writes one telemetry file per move; nil when telemetry is off.
-	moveLogger *moveLogger
+	// realtimeStream feeds moveLogger. Both are nil when telemetry is off.
+	realtimeStream *realtimeStream
+	moveLogger     *moveLogger
 
 	// below is all configuration things
 	dof    int
@@ -361,8 +359,7 @@ func (cfg *Config) telemetryEnabled() bool {
 	return cfg.TelemetryEnabled == nil || *cfg.TelemetryEnabled
 }
 
-// telemetryDir defaults to a directory under the module's data directory,
-// which viam-server keeps across module restarts.
+// telemetryDir defaults to the module's data directory, which survives restarts.
 func (cfg *Config) telemetryDir() string {
 	if cfg.TelemetryOutputPath != "" {
 		return cfg.TelemetryOutputPath
@@ -616,12 +613,12 @@ func NewXArm(ctx context.Context, name resource.Name,
 		if err := prepareTelemetryDir(dir); err != nil {
 			logger.Warnf("per-move telemetry is off: %v", err)
 		} else {
-			x.rtStream = newRTStream(ctx, rtReportAddr(newConf.Host), telemetrySampleBuffer, logger)
+			x.realtimeStream = newRealtimeStream(ctx, realtimeReportAddr(newConf.Host), telemetrySampleBuffer, logger)
 			x.moveLogger = newMoveLogger(moveLoggerConfig{
 				dir:          dir,
 				resourceName: name.Name,
 				armModel:     modelName,
-			}, x.rtStream.samples(), x.rtStream.Drops, logger)
+			}, x.realtimeStream.samples(), x.realtimeStream.Drops, logger)
 			x.moveLogger.start()
 		}
 	}

@@ -587,7 +587,7 @@ func (x *xArm) Close(ctx context.Context) error {
 	x.manualExit.cancel()
 	// The move logger reads from both streams, so it closes first.
 	x.moveLogger.close()
-	x.rtStream.close()
+	x.realtimeStream.close()
 	x.richStream.close()
 	if x.proxyServer != nil {
 		x.stopProxy()
@@ -651,7 +651,7 @@ func (x *xArm) internalMoveThroughJointPositions(
 	armRawSteps := positions
 	info := moveInfo{kind: moveKindUnary, planner: plannerNone, dof: x.dof, moveHZ: mo.moveHZ, waypoints: positions}
 	if mo.direct {
-		// In position mode the controller plans each move itself, at these limits.
+		// The controller plans position-mode moves at these limits.
 		info.kind = moveKindDirect
 		info.speed, info.acceleration = mo.speed, mo.acceleration
 	}
@@ -737,8 +737,7 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 	// because the producer is starving us, sends immediately with no wait; the arm holds its last
 	// setpoint until we catch up. Keeping the arm fed is the caller's contract, not ours to repair.
 	var anchor time.Time
-	// prevTime is the previous point's Time. Each point is sent once the wait for the previous
-	// point ends, so anchor+prevTime is when it is due.
+	// Each point is sent when the wait for the previous one ends, so it is due at anchor+prevTime.
 	var prevTime time.Duration
 	validator := newTrajectoryStreamValidator()
 
@@ -910,8 +909,8 @@ func (v *trajectoryStreamValidator) validate(p arm.TrajectoryPoint, velLimits, a
 	return nil
 }
 
-// createTrajGenSteps asks the trajectory generator for setpoints through positions, and returns
-// them with the per-joint speed and acceleration it gave the generator as limits.
+// createTrajGenSteps returns the generator's setpoints through positions and the per-joint
+// speed and acceleration limits it was given.
 func (x *xArm) createTrajGenSteps(
 	ctx context.Context,
 	curPos []referenceframe.Input,
@@ -1157,8 +1156,7 @@ func (x *xArm) executeInputs(ctx context.Context, rawSteps [][]float64, mo moveO
 		if err := x.sendJointStep(ctx, step, mo); err != nil {
 			return err
 		}
-		// Due times count from the first send rather than from each step's own start, so a late
-		// step's lateness carries into the next ones, as it does on the arm.
+		// Due times count from the first send, so a late step's lateness carries forward as on the arm.
 		mv.recordSend(sendRecord{step: stepIdx, intended: firstSend.Add(time.Duration(stepIdx) * period), sent: time.Now()})
 
 		if mo.waitAtEnd || (stepIdx+1) < len(rawSteps) {

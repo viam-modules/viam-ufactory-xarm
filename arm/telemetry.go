@@ -15,17 +15,14 @@ import (
 	"go.viam.com/rdk/logging"
 )
 
-// Per-move telemetry: for every move the arm makes, one JSON file holding the
-// plan, when each setpoint was due and when it was sent, and the controller's
-// real-time joint data. The top-level and per-sample key names follow the UR module's
-// realtime_trajectory files, so the same tools read both.
+// Per-move telemetry: one JSON file per move with the plan, each setpoint's due
+// and send times, and the controller's real-time joint data. Key names follow
+// the UR module's realtime_trajectory files so the same tools read both.
 //
-// Telemetry must never affect motion. The move goroutine only appends to
-// slices it owns; samples are routed on the logger's own goroutine, and each
-// file is written on a goroutine of its own.
+// Telemetry must never affect motion: the move goroutine only appends to its
+// own slices, and routing and writing run on other goroutines.
 
-// telemetrySampleBuffer is the real-time channel's capacity, about four
-// seconds of samples, so routing can stall briefly without drops.
+// telemetrySampleBuffer holds about four seconds of samples.
 const telemetrySampleBuffer = 1024
 
 type moveKind string
@@ -36,9 +33,7 @@ const (
 	moveKindStreamed moveKind = "streamed"
 )
 
-// What timed a move's setpoints: the module's raw planner, the trajectory
-// generator, nothing (setpoints sent as given), or the caller for streamed
-// moves.
+// What timed a move's setpoints; plannerNone sends them as given.
 const (
 	plannerRaw     = "raw"
 	plannerTrajGen = "trajgen"
@@ -53,25 +48,22 @@ type moveInfo struct {
 	dof     int
 	moveHZ  float64 // setpoint rate for unary and direct moves; 0 for streamed moves
 
-	// speed and acceleration are the per-joint limits, in rad/s and rad/s²,
-	// the move was planned with. Zero means no limits shaped the move.
+	// Per-joint planning limits in rad/s and rad/s²; zero means none.
 	speed, acceleration float64
 
 	waypoints [][]float64 // the goal positions the caller asked for
 	steps     [][]float64 // the setpoints, one per send
 }
 
-// sendRecord is when one setpoint was due and when it went out. received is
-// zero except for streamed moves, where it is when the point's batch was
-// taken off the channel.
+// sendRecord is when one setpoint was due and sent. received is set only for
+// streamed moves: when the point's batch was taken off the channel.
 type sendRecord struct {
 	step                     int
 	received, intended, sent time.Time
 }
 
-// moveRecord collects one move's telemetry. The move's goroutine owns info,
-// planTimes and sends until finish hands the record to the logger; the
-// remaining fields are guarded by the logger's mutex.
+// moveRecord is one move's telemetry. The move's goroutine owns info,
+// planTimes and sends until finish; the logger's mutex guards the rest.
 type moveRecord struct {
 	l         *moveLogger
 	id        string
@@ -85,7 +77,7 @@ type moveRecord struct {
 	dropsAtStart uint64
 	dropsAtEnd   uint64
 
-	samples []rtSample
+	samples []realtimeSample
 }
 
 type moveLoggerConfig struct {
@@ -94,29 +86,24 @@ type moveLoggerConfig struct {
 	armModel     string
 }
 
-// moveLogger writes one telemetry file per move. It reads real-time samples
-// for the life of the arm and collects them for one move at a time, from when
-// it begins until it finishes. The arm's operation manager waits for a move's
-// finish before the next move begins, so each sample belongs to at most one
-// move.
+// moveLogger writes one telemetry file per move, attaching the real-time
+// samples taken while it ran. The operation manager runs one move at a time, so
+// each sample belongs to at most one move.
 type moveLogger struct {
 	cfg    moveLoggerConfig
 	logger logging.Logger
 
-	src   <-chan rtSample
+	src   <-chan realtimeSample
 	drops func() uint64
-	// write persists a finished record; a field so tests can stall it.
-	write func(*moveRecord) error
-	// lastSample is when run last took a sample, in Unix nanoseconds. begin
-	// reads it without the lock.
+	write func(*moveRecord) error // a field so tests can stall it
+	// lastSample is when the last sample was routed, in Unix nanoseconds.
 	lastSample atomic.Int64
 
 	mu sync.Mutex
-	// cur is the running move, or the last one until a sample stamped after it
-	// finished arrives or the next move begins.
-	cur *moveRecord
-	// ended holds finished moves for run to write.
-	ended  []*moveRecord
+	// cur is the running move, or the last one until a later sample or the
+	// next move closes it out.
+	cur    *moveRecord
+	ended  []*moveRecord // closed out, waiting to be written
 	closed bool
 
 	stop     chan struct{}
@@ -125,9 +112,8 @@ type moveLogger struct {
 	writing  sync.WaitGroup
 }
 
-// prepareTelemetryDir creates the telemetry output directory. It fails when
-// there is nowhere to write, so the caller can leave telemetry off without
-// opening the real-time port.
+// prepareTelemetryDir creates the output directory, so the caller can leave
+// telemetry off without opening the real-time port when it cannot.
 func prepareTelemetryDir(dir string) error {
 	if dir == "" {
 		return errors.New("no telemetry_output_path set and VIAM_MODULE_DATA is empty")
@@ -138,11 +124,9 @@ func prepareTelemetryDir(dir string) error {
 	return nil
 }
 
-// newMoveLogger returns an unstarted logger that reads samples from src, such
-// as an rtStream's; drops reports how many samples the source has dropped. The
-// logger does not own the source: whoever does closes it, before or after
-// closing the logger.
-func newMoveLogger(cfg moveLoggerConfig, src <-chan rtSample, drops func() uint64, logger logging.Logger) *moveLogger {
+// newMoveLogger returns an unstarted logger reading samples from src, whose
+// drop count is drops. The logger does not own or close src.
+func newMoveLogger(cfg moveLoggerConfig, src <-chan realtimeSample, drops func() uint64, logger logging.Logger) *moveLogger {
 	l := &moveLogger{
 		cfg:     cfg,
 		logger:  logger,
@@ -159,8 +143,8 @@ func (l *moveLogger) start() {
 	go l.run()
 }
 
-// close stops reading samples, writes every move that has ended, and waits for
-// the writes to finish. Safe to call on a nil logger and more than once.
+// close writes every finished move and waits for the writes. Safe on nil and
+// more than once.
 func (l *moveLogger) close() {
 	if l == nil {
 		return
@@ -170,17 +154,15 @@ func (l *moveLogger) close() {
 	l.writing.Wait()
 }
 
-// begin starts recording a move and returns its record, or nil when the
-// logger is nil or closed, or no real-time sample has arrived for
-// reportStaleAfter. Every moveRecord method is safe on nil, so motion code
-// needs no checks.
+// begin starts recording a move. It returns nil when the logger is nil or
+// closed, or no sample arrived within reportStaleAfter; every moveRecord method
+// is safe on nil.
 func (l *moveLogger) begin(info moveInfo) *moveRecord {
 	if l == nil {
 		return nil
 	}
-	// Without samples a file would show only what was sent, not what the arm
-	// did, and with no sample to close the move out it would wait in memory
-	// until the logger closes.
+	// Without samples the file says nothing about what the arm did, and the
+	// move would wait in memory until close for a sample to close it out.
 	if time.Since(time.Unix(0, l.lastSample.Load())) > reportStaleAfter {
 		return nil
 	}
@@ -207,8 +189,7 @@ func (l *moveLogger) begin(info moveInfo) *moveRecord {
 	return r
 }
 
-// copyPositions copies the positions so the caller can reuse its slices while
-// the record waits to be written.
+// copyPositions lets the caller reuse its slices while the record waits.
 func copyPositions(in [][]float64) [][]float64 {
 	if len(in) == 0 {
 		return nil
@@ -220,8 +201,7 @@ func copyPositions(in [][]float64) [][]float64 {
 	return out
 }
 
-// recordSend appends one send. It touches only the record, so the send loop
-// never waits on the logger.
+// recordSend appends one send without taking the logger's lock.
 func (r *moveRecord) recordSend(s sendRecord) {
 	if r == nil {
 		return
@@ -239,9 +219,8 @@ func (r *moveRecord) addPoint(positions []float64, t time.Duration) int {
 	return len(r.info.steps) - 1
 }
 
-// finish ends the move with the error it returned, if any. The logger writes
-// it once a sample stamped after now arrives, the next move begins, or the
-// logger closes. Safe to call on a nil record.
+// finish ends the move with its error, if any. It is written once a later
+// sample arrives, the next move begins, or the logger closes.
 func (r *moveRecord) finish(err error) {
 	if r == nil {
 		return
@@ -250,15 +229,13 @@ func (r *moveRecord) finish(err error) {
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.cur != r {
-		// The logger closed while this move ran.
+	if l.cur != r { // the logger closed during the move
 		return
 	}
 	r.end, r.err = now, err
 }
 
-// run routes samples to the current move and starts writing each finished
-// move's file.
+// run routes samples to the current move and writes finished moves.
 func (l *moveLogger) run() {
 	defer close(l.runDone)
 	for {
@@ -276,18 +253,16 @@ func (l *moveLogger) run() {
 	}
 }
 
-func (l *moveLogger) route(smp rtSample) {
+func (l *moveLogger) route(smp realtimeSample) {
 	l.lastSample.Store(time.Now().UnixNano())
 	l.mu.Lock()
 	if r := l.cur; r != nil {
 		switch {
 		case !r.end.IsZero() && !smp.HostRecv.Before(r.end):
-			// Samples arrive in the order they were stamped, so every one from
-			// before the move ended has been routed.
+			// Samples arrive in order, so every one from the move is routed.
 			l.ended = append(l.ended, r)
 			l.cur = nil
-		// A sample still in the channel when the current move began predates
-		// it, and is dropped rather than given to a move that had not begun.
+		// Drop samples queued before the move began.
 		case !smp.HostRecv.Before(r.start):
 			r.samples = append(r.samples, smp)
 		}
@@ -298,9 +273,8 @@ func (l *moveLogger) route(smp rtSample) {
 	l.writeAll(ready)
 }
 
-// shutdown writes every move that has finished. A move still running is not
-// written: its goroutine may still be appending sends, which writing must not
-// read concurrently.
+// shutdown writes every finished move. A running move is skipped because its
+// goroutine may still be appending sends.
 func (l *moveLogger) shutdown() {
 	l.mu.Lock()
 	l.closed = true
@@ -317,9 +291,8 @@ func (l *moveLogger) shutdown() {
 	l.writeAll(pending)
 }
 
-// writeAll writes records that the logger no longer holds, so nothing else
-// reads them. Each is written on its own goroutine, so a slow disk never stops
-// samples being routed.
+// writeAll writes each record on its own goroutine, so a slow disk never stalls
+// routing. The logger must no longer hold the records.
 func (l *moveLogger) writeAll(records []*moveRecord) {
 	for _, r := range records {
 		r.dropsAtEnd = l.drops()
@@ -342,7 +315,7 @@ func (l *moveLogger) writeFile(r *moveRecord) error {
 		return err
 	}
 	name := l.telemetryFileName(r)
-	// Write under a hidden name and rename, so a reader never sees a partial file.
+	// Rename from a hidden name so readers never see a partial file.
 	tmp := filepath.Join(l.cfg.dir, "."+name+".tmp")
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
@@ -358,8 +331,7 @@ type telemetryFile struct {
 	ResourceName string   `json:"resource_name"`
 	Kind         moveKind `json:"kind"`
 	Planner      string   `json:"planner"`
-	// Configuration holds the limits the move was planned with; it is absent
-	// when no limits of ours shaped the move.
+	// Configuration is absent when no limits of ours shaped the move.
 	Configuration *telemetryLimits `json:"configuration,omitempty"`
 	Error         string           `json:"error,omitempty"`
 
@@ -368,7 +340,7 @@ type telemetryFile struct {
 	Sends             []sendJSON    `json:"sends"`
 	RealtimeSamples   []sampleJSON  `json:"realtime_samples"`
 
-	RTDrops uint64 `json:"rt_drops"`
+	RealtimeDrops uint64 `json:"realtime_drops"`
 }
 
 type telemetryLimits struct {
@@ -381,8 +353,7 @@ type plannedJSON struct {
 	TimeFromStart float64   `json:"time_from_start_sec"`
 }
 
-// sendJSON times are microseconds on the host's monotonic clock from the
-// start of the move.
+// sendJSON times are host microseconds from the start of the move.
 type sendJSON struct {
 	Step       int    `json:"step"`
 	ReceivedUS *int64 `json:"received_us,omitempty"`
@@ -391,7 +362,7 @@ type sendJSON struct {
 }
 
 // sampleJSON is one real-time sample. timestamp_us is the controller's clock;
-// host_recv_us is the host's monotonic clock from the start of the move.
+// host_recv_us is host microseconds from the start of the move.
 type sampleJSON struct {
 	TimestampUS         uint64    `json:"timestamp_us"`
 	HostRecvUS          int64     `json:"host_recv_us"`
@@ -421,7 +392,7 @@ func (l *moveLogger) encode(r *moveRecord) telemetryFile {
 		PlannedTrajectory: make([]plannedJSON, len(r.info.steps)),
 		Sends:             make([]sendJSON, len(r.sends)),
 		RealtimeSamples:   make([]sampleJSON, len(r.samples)),
-		RTDrops:           r.dropsAtEnd - r.dropsAtStart,
+		RealtimeDrops:     r.dropsAtEnd - r.dropsAtStart,
 	}
 	if r.err != nil {
 		f.Error = r.err.Error()
@@ -454,7 +425,7 @@ func (l *moveLogger) encode(r *moveRecord) telemetryFile {
 		}
 		f.Sends[i] = j
 	}
-	dof := min(max(r.info.dof, 0), rtJoints)
+	dof := min(max(r.info.dof, 0), realtimeJoints)
 	for i := range r.samples {
 		s := &r.samples[i]
 		f.RealtimeSamples[i] = sampleJSON{

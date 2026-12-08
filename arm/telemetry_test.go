@@ -18,47 +18,46 @@ import (
 
 // newTestMoveLogger returns an unstarted logger fed from the returned channel
 // instead of a real-time connection.
-func newTestMoveLogger(t *testing.T, cfg moveLoggerConfig) (*moveLogger, chan rtSample) {
+func newTestMoveLogger(t *testing.T, cfg moveLoggerConfig) (*moveLogger, chan realtimeSample) {
 	t.Helper()
 	if cfg.dir == "" {
 		cfg.dir = t.TempDir()
 	}
 	cfg.resourceName, cfg.armModel = "arm", "xArm6"
-	ch := make(chan rtSample, 64)
+	ch := make(chan realtimeSample, 64)
 	l := newMoveLogger(cfg, ch, func() uint64 { return 0 }, logging.NewTestLogger(t))
 	return l, ch
 }
 
 // startTestMoveLogger returns a running logger that has taken a sample, so
 // moves begun on it are recorded.
-func startTestMoveLogger(t *testing.T, cfg moveLoggerConfig) (*moveLogger, chan rtSample) {
+func startTestMoveLogger(t *testing.T, cfg moveLoggerConfig) (*moveLogger, chan realtimeSample) {
 	t.Helper()
 	l, ch := newTestMoveLogger(t, cfg)
 	l.start()
 	t.Cleanup(l.close)
-	sendRT(t, ch, rtSample{})
+	sendRealtime(t, ch, realtimeSample{})
 	return l, ch
 }
 
-func rtAt(us uint64) rtSample {
-	s := rtSample{ControllerUS: us, HostRecv: time.Now(), State: 1, Mode: 1}
-	for j := range rtJoints {
+func realtimeAt(us uint64) realtimeSample {
+	s := realtimeSample{ControllerUS: us, HostRecv: time.Now(), State: 1, Mode: 1}
+	for j := range realtimeJoints {
 		s.ActualPos[j] = float32(j)
 		s.TargetPos[j] = float32(j) + 0.5
 	}
 	return s
 }
 
-// sendRT hands samples to the logger and waits until it has routed them. The
-// logger routes one sample before taking the next, so once it has taken a
-// final barrier sample, every sample before it is routed. The barrier's zero
-// HostRecv predates every move, so the logger drops it.
-func sendRT(t *testing.T, ch chan rtSample, samples ...rtSample) {
+// sendRealtime hands samples to the logger and waits until it has routed them,
+// by sending a barrier sample after them. The barrier's zero HostRecv predates
+// every move, so the logger drops it.
+func sendRealtime(t *testing.T, ch chan realtimeSample, samples ...realtimeSample) {
 	t.Helper()
 	for _, s := range samples {
 		ch <- s
 	}
-	ch <- rtSample{}
+	ch <- realtimeSample{}
 	deadline := time.Now().Add(2 * time.Second)
 	for len(ch) > 0 {
 		if time.Now().After(deadline) {
@@ -128,11 +127,11 @@ func TestMoveLogger(t *testing.T) {
 			intended := start.Add(time.Duration(i) * 10 * time.Millisecond)
 			r.recordSend(sendRecord{step: i, intended: intended, sent: intended.Add(2 * time.Millisecond)})
 		}
-		later := rtAt(5000)
+		later := realtimeAt(5000)
 		later.HostRecv = start.Add(5 * time.Millisecond)
-		sendRT(t, ch, rtAt(1000), later)
+		sendRealtime(t, ch, realtimeAt(1000), later)
 		r.finish(nil)
-		sendRT(t, ch, rtAt(9000)) // after the move finished, so not kept
+		sendRealtime(t, ch, realtimeAt(9000)) // after the move finished, so not kept
 
 		names := waitForTelemetryFiles(t, dir, 1)
 		test.That(t, names[0], test.ShouldEqual, r.id+"_arm_realtime_trajectory.json")
@@ -204,9 +203,9 @@ func TestMoveLogger(t *testing.T) {
 		l, ch := startTestMoveLogger(t, moveLoggerConfig{dir: dir})
 
 		r := l.begin(unaryInfo())
-		sendRT(t, ch, rtAt(1000))
+		sendRealtime(t, ch, realtimeAt(1000))
 		r.finish(nil)
-		sendRT(t, ch, rtAt(2000))
+		sendRealtime(t, ch, realtimeAt(2000))
 
 		f := readTelemetry(t, filepath.Join(dir, waitForTelemetryFiles(t, dir, 1)[0]))
 		test.That(t, len(f.RealtimeSamples), test.ShouldEqual, 1)
@@ -218,10 +217,10 @@ func TestMoveLogger(t *testing.T) {
 		l, ch := startTestMoveLogger(t, moveLoggerConfig{dir: dir})
 
 		first := l.begin(unaryInfo())
-		sendRT(t, ch, rtAt(1000))
+		sendRealtime(t, ch, realtimeAt(1000))
 		first.finish(nil)
 		second := l.begin(unaryInfo())
-		sendRT(t, ch, rtAt(3000))
+		sendRealtime(t, ch, realtimeAt(3000))
 		waitForTelemetryFiles(t, dir, 1)
 		second.finish(nil)
 		l.close()
@@ -250,17 +249,17 @@ func TestMoveLogger(t *testing.T) {
 			return nil
 		}
 		l.start()
-		sendRT(t, ch, rtSample{})
+		sendRealtime(t, ch, realtimeSample{})
 
 		first := l.begin(unaryInfo())
 		first.finish(nil)
 		// A sample stamped after the first move finished gets it written.
-		sendRT(t, ch, rtAt(0))
+		sendRealtime(t, ch, realtimeAt(0))
 		<-started // the first write is stuck
 
 		second := l.begin(unaryInfo())
 		test.That(t, second, test.ShouldNotBeNil)
-		sendRT(t, ch, rtAt(1000), rtAt(5000), rtAt(9000))
+		sendRealtime(t, ch, realtimeAt(1000), realtimeAt(5000), realtimeAt(9000))
 		l.mu.Lock()
 		n := len(second.samples)
 		l.mu.Unlock()
@@ -281,7 +280,7 @@ func TestMoveLogger(t *testing.T) {
 		dir := t.TempDir()
 		l, ch := newTestMoveLogger(t, moveLoggerConfig{dir: dir})
 		l.start()
-		sendRT(t, ch, rtSample{})
+		sendRealtime(t, ch, realtimeSample{})
 
 		l.begin(moveInfo{kind: moveKindDirect, dof: 6}).finish(nil)
 		l.close()
@@ -308,7 +307,7 @@ func TestMoveLogger(t *testing.T) {
 		t.Cleanup(l.close)
 
 		test.That(t, l.begin(unaryInfo()), test.ShouldBeNil)
-		sendRT(t, ch, rtSample{})
+		sendRealtime(t, ch, realtimeSample{})
 		test.That(t, l.begin(unaryInfo()), test.ShouldNotBeNil)
 		l.lastSample.Store(time.Now().Add(-reportStaleAfter - time.Second).UnixNano())
 		test.That(t, l.begin(unaryInfo()), test.ShouldBeNil)
@@ -328,7 +327,7 @@ func TestMoveLogger(t *testing.T) {
 		dir := t.TempDir()
 		l, ch := newTestMoveLogger(t, moveLoggerConfig{dir: dir})
 		l.start()
-		sendRT(t, ch, rtSample{})
+		sendRealtime(t, ch, realtimeSample{})
 
 		l.begin(unaryInfo()).finish(nil)
 		close(ch)
@@ -351,16 +350,16 @@ func TestMoveLogger(t *testing.T) {
 
 	t.Run("reads the real-time port", func(t *testing.T) {
 		dir := t.TempDir()
-		pkts, _ := rtPackets(20)
+		pkts, _ := realtimePackets(20)
 		// The first connection's one packet lets a move begin; the rest arrive
 		// on the reconnect, half a second later, after the move has begun.
 		srv := newFakeReportServer(t, pkts[:1], pkts[1:])
 		logger := logging.NewTestLogger(t)
-		rt := newRTStream(context.Background(), srv.ln.Addr().String(), telemetrySampleBuffer, logger)
-		t.Cleanup(rt.close)
+		stream := newRealtimeStream(context.Background(), srv.ln.Addr().String(), telemetrySampleBuffer, logger)
+		t.Cleanup(stream.close)
 		l := newMoveLogger(moveLoggerConfig{
 			dir: dir, resourceName: "arm", armModel: "xArm6",
-		}, rt.samples(), rt.Drops, logger)
+		}, stream.samples(), stream.Drops, logger)
 		l.start()
 		t.Cleanup(l.close)
 
