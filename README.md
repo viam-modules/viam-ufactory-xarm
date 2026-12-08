@@ -300,9 +300,9 @@ Entering manual mode fails if the controller doesn't reach it, and the error say
 
 Every move writes one JSON file to `telemetry_output_path`, named `<start time in µs>_<arm name>_<kind>.json`, where kind is `unary`, `direct` or `streamed`. A file holds:
 
-- the move's kind, control mode, planner, outcome, and the speed and acceleration limits it was planned with (`configuration`; absent for streamed moves, which the caller planned);
+- the move's kind, planner, outcome, and the speed and acceleration limits it was planned with (`configuration`; absent for streamed moves, which the caller planned);
 - the planned setpoints (`planned_trajectory`), and when each was due and actually sent (`sends`: `intended_us` and `sent_us`, so `sent_us − intended_us` is how late a send was);
-- the controller's 250 Hz commanded and measured joint data from its real-time port (30000, firmware 2.1.0 or later) in `realtime_samples`, each with the controller error code, warning code and brake and servo masks at that moment;
+- the controller's 250 Hz commanded and measured joint data from its real-time port (30000, firmware 2.1.0 or later) in `realtime_samples`;
 - `rt_drops`, samples lost because the module fell behind. Gaps in the real-time data, such as a dropped connection or a controller restart, show as jumps in the samples' controller timestamps (`timestamp_us`).
 
 Samples keep coming for 300 ms after a move ends, or until the next move begins, to show the arm settling. The keys match the UR module's telemetry files.

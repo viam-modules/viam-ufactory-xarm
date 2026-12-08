@@ -621,7 +621,6 @@ func NewXArm(ctx context.Context, name resource.Name,
 				dir:          dir,
 				resourceName: name.Name,
 				armModel:     modelName,
-				status:       x.richStream.latestReport,
 			}, x.rtStream.samples(), x.rtStream.Drops, logger)
 			x.moveLogger.start()
 		}

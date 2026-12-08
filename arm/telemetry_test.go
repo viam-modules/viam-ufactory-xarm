@@ -15,8 +15,6 @@ import (
 	"go.viam.com/test"
 )
 
-var testStatus = richReport{WarnCode: 2, BrakeMask: 0x3f, EnableMask: 0x3f}
-
 // newTestMoveLogger returns an unstarted logger fed from the returned channel
 // instead of a real-time connection, with a short tail window.
 func newTestMoveLogger(t *testing.T, cfg moveLoggerConfig) (*moveLogger, chan rtSample) {
@@ -25,9 +23,6 @@ func newTestMoveLogger(t *testing.T, cfg moveLoggerConfig) (*moveLogger, chan rt
 		cfg.dir = t.TempDir()
 	}
 	cfg.resourceName, cfg.armModel = "arm", "xArm6"
-	if cfg.status == nil {
-		cfg.status = func() (richReport, error) { return testStatus, nil }
-	}
 	ch := make(chan rtSample, 64)
 	l := newMoveLogger(cfg, ch, func() uint64 { return 0 }, logging.NewTestLogger(t))
 	l.tailWindow = 200 * time.Millisecond
@@ -71,6 +66,7 @@ func sendRT(t *testing.T, l *moveLogger, ch chan rtSample, samples ...rtSample) 
 	l.mu.Unlock()
 }
 
+
 func telemetryFiles(t *testing.T, dir string) []string {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -111,7 +107,7 @@ func readTelemetry(t *testing.T, path string) telemetryFile {
 
 func unaryInfo() moveInfo {
 	return moveInfo{
-		kind: moveKindUnary, mode: "servo", planner: "raw", dof: 6, moveHZ: 100,
+		kind: moveKindUnary, planner: "raw", dof: 6, moveHZ: 100,
 		speed: 1, acceleration: 2,
 		waypoints: [][]float64{{1, 1, 1, 1, 1, 1}},
 		steps:     [][]float64{{0, 0, 0, 0, 0, 0}, {0.5, 0.5, 0.5, 0.5, 0.5, 0.5}, {1, 1, 1, 1, 1, 1}},
@@ -142,14 +138,11 @@ func TestMoveLogger(t *testing.T) {
 		test.That(t, names[0], test.ShouldEndWith, "_arm_unary.json")
 		f := readTelemetry(t, filepath.Join(dir, names[0]))
 
-		test.That(t, f.SchemaVersion, test.ShouldEqual, telemetrySchemaVersion)
 		test.That(t, f.MoveID, test.ShouldNotBeEmpty)
 		test.That(t, f.RobotModel, test.ShouldEqual, "xArm6")
 		test.That(t, f.ResourceName, test.ShouldEqual, "arm")
 		test.That(t, f.Kind, test.ShouldEqual, moveKindUnary)
-		test.That(t, f.IntendedMode, test.ShouldEqual, "servo")
 		test.That(t, f.Planner, test.ShouldEqual, "raw")
-		test.That(t, f.MoveHZ, test.ShouldEqual, 100)
 		test.That(t, f.Outcome, test.ShouldEqual, "ok")
 		test.That(t, f.Error, test.ShouldBeEmpty)
 		test.That(t, f.Configuration, test.ShouldNotBeNil)
@@ -173,16 +166,13 @@ func TestMoveLogger(t *testing.T) {
 		test.That(t, s.HostRecvUS, test.ShouldBeGreaterThan, 0)
 		test.That(t, s.Positions, test.ShouldResemble, []float32{0, 1, 2, 3, 4, 5})
 		test.That(t, s.TargetPositions[5], test.ShouldEqual, 5.5)
-		test.That(t, *s.WarnCode, test.ShouldEqual, 2)
-		test.That(t, *s.ErrorCode, test.ShouldEqual, 0)
-		test.That(t, *s.BrakeMask, test.ShouldEqual, 0x3f)
 	})
 
 	t.Run("a streamed move records arrival times and no limits", func(t *testing.T) {
 		dir := t.TempDir()
 		l, _ := startTestMoveLogger(t, moveLoggerConfig{dir: dir})
 
-		r := l.begin(moveInfo{kind: moveKindStreamed, mode: "servo", planner: "caller", dof: 6})
+		r := l.begin(moveInfo{kind: moveKindStreamed, planner: "caller", dof: 6})
 		received := time.Now()
 		test.That(t, r.addPoint([]float64{0, 0, 0, 0, 0, 0}, 0), test.ShouldEqual, 0)
 		step := r.addPoint([]float64{1, 1, 1, 1, 1, 1}, 10*time.Millisecond)
@@ -194,7 +184,6 @@ func TestMoveLogger(t *testing.T) {
 		test.That(t, f.Kind, test.ShouldEqual, moveKindStreamed)
 		test.That(t, f.Planner, test.ShouldEqual, "caller")
 		test.That(t, f.Configuration, test.ShouldBeNil)
-		test.That(t, f.MoveHZ, test.ShouldEqual, 0)
 		test.That(t, len(f.PlannedTrajectory), test.ShouldEqual, 2)
 		test.That(t, f.PlannedTrajectory[1].TimeFromStart, test.ShouldAlmostEqual, 0.01)
 		test.That(t, len(f.Sends), test.ShouldEqual, 1)
@@ -247,21 +236,6 @@ func TestMoveLogger(t *testing.T) {
 		test.That(t, got, test.ShouldResemble, [][]uint64{{1000, 2000}, {3000}})
 	})
 
-	t.Run("status fields are absent without a fresh rich report", func(t *testing.T) {
-		dir := t.TempDir()
-		l, ch := startTestMoveLogger(t, moveLoggerConfig{
-			dir:    dir,
-			status: func() (richReport, error) { return richReport{}, errNoReport },
-		})
-		r := l.begin(unaryInfo())
-		sendRT(t, l, ch, rtAt(1000))
-		r.finish(nil)
-
-		f := readTelemetry(t, filepath.Join(dir, waitForTelemetryFiles(t, dir, 1)[0]))
-		test.That(t, f.RealtimeSamples[0].ErrorCode, test.ShouldBeNil)
-		test.That(t, f.RealtimeSamples[0].WarnCode, test.ShouldBeNil)
-	})
-
 	t.Run("a slow write holds samples and loses no move", func(t *testing.T) {
 		l, ch := newTestMoveLogger(t, moveLoggerConfig{})
 		started, release := make(chan struct{}, 3), make(chan struct{})
@@ -296,7 +270,7 @@ func TestMoveLogger(t *testing.T) {
 			n := len(second.samples)
 			var firstUS uint64
 			if n > 0 {
-				firstUS = second.samples[0].rt.ControllerUS
+				firstUS = second.samples[0].ControllerUS
 			}
 			l.mu.Unlock()
 			if n >= 10 {
@@ -321,7 +295,7 @@ func TestMoveLogger(t *testing.T) {
 		l.tailWindow = time.Hour
 		l.start()
 
-		l.begin(moveInfo{kind: moveKindDirect, mode: moveModePosition, dof: 6}).finish(nil)
+		l.begin(moveInfo{kind: moveKindDirect, dof: 6}).finish(nil)
 		l.close()
 
 		names := telemetryFiles(t, dir)
@@ -343,7 +317,7 @@ func TestMoveLogger(t *testing.T) {
 		dir := t.TempDir()
 		l, _ := startTestMoveLogger(t, moveLoggerConfig{dir: dir})
 		replaced := l.begin(unaryInfo())
-		next := l.begin(moveInfo{kind: moveKindDirect, mode: moveModePosition, dof: 6})
+		next := l.begin(moveInfo{kind: moveKindDirect, dof: 6})
 		replaced.finish(nil)
 		next.finish(nil)
 		l.close()
@@ -399,7 +373,6 @@ func TestMoveLogger(t *testing.T) {
 		t.Cleanup(rt.close)
 		l := newMoveLogger(moveLoggerConfig{
 			dir: dir, resourceName: "arm", armModel: "xArm6",
-			status: func() (richReport, error) { return testStatus, nil },
 		}, rt.samples(), rt.Drops, logger)
 		l.start()
 		t.Cleanup(l.close)

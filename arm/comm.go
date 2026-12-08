@@ -649,10 +649,10 @@ func (x *xArm) internalMoveThroughJointPositions(
 	}
 
 	armRawSteps := positions
-	info := moveInfo{kind: moveKindUnary, mode: moveModeServo, planner: plannerNone, dof: x.dof, moveHZ: mo.moveHZ, waypoints: positions}
+	info := moveInfo{kind: moveKindUnary, planner: plannerNone, dof: x.dof, moveHZ: mo.moveHZ, waypoints: positions}
 	if mo.direct {
 		// In position mode the controller plans each move itself, at these limits.
-		info.kind, info.mode = moveKindDirect, moveModePosition
+		info.kind = moveKindDirect
 		info.speed, info.acceleration = mo.speed, mo.acceleration
 	}
 	if x.trajGen != nil {
@@ -727,7 +727,7 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 		return err
 	}
 
-	mv := x.moveLogger.begin(moveInfo{kind: moveKindStreamed, mode: moveModeServo, planner: plannerCaller, dof: x.dof})
+	mv := x.moveLogger.begin(moveInfo{kind: moveKindStreamed, planner: plannerCaller, dof: x.dof})
 	defer func() { mv.finish(err) }()
 
 	// Point times are relative to the start of the motion; the first point is at t=0. We anchor

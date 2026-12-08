@@ -17,16 +17,13 @@ import (
 
 // Per-move telemetry: for every move the arm makes, one JSON file holding the
 // plan, when each setpoint was due and when it was sent, and the controller's
-// real-time joint data with the rich report's status alongside each sample.
-// The top-level and per-sample key names follow the UR module's
+// real-time joint data. The top-level and per-sample key names follow the UR module's
 // realtime_trajectory files, so the same tools read both.
 //
 // Telemetry must never affect motion. The move goroutine only appends to
 // slices it owns; samples are routed, and files written, on the logger's own
 // goroutine.
 const (
-	telemetrySchemaVersion = 1
-
 	// telemetryTailWindow is how long a move keeps collecting samples after it
 	// ends, to capture the arm settling.
 	telemetryTailWindow = 300 * time.Millisecond
@@ -49,13 +46,10 @@ const (
 	moveKindStreamed moveKind = "streamed"
 )
 
-// The control mode a move ran in, and what timed its setpoints: the module's
-// raw planner, the trajectory generator, nothing (setpoints sent as given),
-// or the caller for streamed moves.
+// What timed a move's setpoints: the module's raw planner, the trajectory
+// generator, nothing (setpoints sent as given), or the caller for streamed
+// moves.
 const (
-	moveModeServo    = "servo"
-	moveModePosition = "position"
-
 	plannerRaw     = "raw"
 	plannerTrajGen = "trajgen"
 	plannerNone    = "none"
@@ -65,7 +59,6 @@ const (
 // moveInfo describes a move as it starts.
 type moveInfo struct {
 	kind    moveKind
-	mode    string // moveModeServo or moveModePosition
 	planner string // one of the planner constants
 	dof     int
 	moveHZ  float64 // setpoint rate for unary and direct moves; 0 for streamed moves
@@ -86,12 +79,6 @@ type sendRecord struct {
 	received, intended, sent time.Time
 }
 
-type telemetrySample struct {
-	rt       rtSample
-	status   richReport
-	statusOK bool
-}
-
 // moveRecord collects one move's telemetry. The move's goroutine owns info,
 // planTimes and sends until finish hands the record to the logger; the
 // remaining fields are guarded by the logger's mutex.
@@ -108,7 +95,7 @@ type moveRecord struct {
 	dropsAtStart uint64
 	dropsAtEnd   uint64
 
-	samples   []telemetrySample
+	samples   []rtSample
 	truncated int
 }
 
@@ -116,9 +103,6 @@ type moveLoggerConfig struct {
 	dir          string
 	resourceName string
 	armModel     string
-	// status returns the latest rich report, for the status fields of each
-	// sample.
-	status func() (richReport, error)
 }
 
 // moveLogger writes one telemetry file per move. It reads real-time samples
@@ -210,7 +194,7 @@ func (l *moveLogger) begin(info moveInfo) *moveRecord {
 	}
 	if info.moveHZ > 0 {
 		expected := int(float64(len(info.steps))/info.moveHZ*250) + 128
-		r.samples = make([]telemetrySample, 0, min(expected, telemetryMaxSamples))
+		r.samples = make([]rtSample, 0, min(expected, telemetryMaxSamples))
 	}
 	r.dropsAtStart = l.drops()
 
@@ -320,20 +304,14 @@ func (l *moveLogger) route(smp rtSample) {
 	// begun.
 	if r := l.cur; r != nil && !smp.HostRecv.Before(r.start) &&
 		(r.deadline.IsZero() || smp.HostRecv.Before(r.deadline)) {
-		s := telemetrySample{rt: smp}
-		if l.cfg.status != nil {
-			if st, err := l.cfg.status(); err == nil {
-				s.status, s.statusOK = st, true
-			}
-		}
-		l.add(r, s)
+		l.add(r, smp)
 	}
 	l.mu.Unlock()
 	l.flushExpired(time.Now())
 }
 
 // add appends a sample to r. Called with l.mu held.
-func (l *moveLogger) add(r *moveRecord, s telemetrySample) {
+func (l *moveLogger) add(r *moveRecord, s rtSample) {
 	if len(r.samples) >= telemetryMaxSamples {
 		r.truncated++
 		return
@@ -408,17 +386,13 @@ func (l *moveLogger) writeFile(r *moveRecord) error {
 }
 
 type telemetryFile struct {
-	SchemaVersion int      `json:"schema_version"`
-	MoveID        string   `json:"move_id"`
-	Timestamp     string   `json:"timestamp"`
-	EndTimestamp  string   `json:"end_timestamp"`
-	RobotModel    string   `json:"robot_model"`
-	ResourceName  string   `json:"resource_name"`
-	DOF           int      `json:"dof"`
-	Kind          moveKind `json:"kind"`
-	IntendedMode  string   `json:"intended_mode"`
-	Planner       string   `json:"planner"`
-	MoveHZ        float64  `json:"move_hz,omitempty"`
+	MoveID       string   `json:"move_id"`
+	Timestamp    string   `json:"timestamp"`
+	EndTimestamp string   `json:"end_timestamp"`
+	RobotModel   string   `json:"robot_model"`
+	ResourceName string   `json:"resource_name"`
+	Kind         moveKind `json:"kind"`
+	Planner      string   `json:"planner"`
 	// Configuration holds the limits the move was planned with; it is absent
 	// when no limits of ours shaped the move.
 	Configuration *telemetryLimits `json:"configuration,omitempty"`
@@ -454,9 +428,7 @@ type sendJSON struct {
 }
 
 // sampleJSON is one real-time sample. timestamp_us is the controller's clock;
-// host_recv_us is the host's monotonic clock from the start of the move. The
-// status fields come from the latest rich report and are absent when there
-// was none fresh enough to trust.
+// host_recv_us is the host's monotonic clock from the start of the move.
 type sampleJSON struct {
 	TimestampUS         uint64    `json:"timestamp_us"`
 	HostRecvUS          int64     `json:"host_recv_us"`
@@ -471,25 +443,17 @@ type sampleJSON struct {
 	TargetAccelerations []float32 `json:"target_accelerations_rad_per_sec2"`
 	ActualCurrent       []float32 `json:"actual_current"`
 	EstimatedTorque     []float32 `json:"estimated_torque"`
-	ErrorCode           *byte     `json:"error_code,omitempty"`
-	WarnCode            *byte     `json:"warn_code,omitempty"`
-	BrakeMask           *byte     `json:"brake_mask,omitempty"`
-	EnableMask          *byte     `json:"enable_mask,omitempty"`
 }
 
 func (l *moveLogger) encode(r *moveRecord) telemetryFile {
 	f := telemetryFile{
-		SchemaVersion:     telemetrySchemaVersion,
 		MoveID:            uuid.NewString(),
 		Timestamp:         r.start.UTC().Format(time.RFC3339Nano),
 		EndTimestamp:      r.end.UTC().Format(time.RFC3339Nano),
 		RobotModel:        l.cfg.armModel,
 		ResourceName:      l.cfg.resourceName,
-		DOF:               r.info.dof,
 		Kind:              r.info.kind,
-		IntendedMode:      r.info.mode,
 		Planner:           r.info.planner,
-		MoveHZ:            r.info.moveHZ,
 		Outcome:           "ok",
 		Waypoints:         r.info.waypoints,
 		PlannedTrajectory: make([]plannedJSON, len(r.info.steps)),
@@ -536,26 +500,21 @@ func (l *moveLogger) encode(r *moveRecord) telemetryFile {
 	dof := min(max(r.info.dof, 0), rtJoints)
 	for i := range r.samples {
 		s := &r.samples[i]
-		j := sampleJSON{
-			TimestampUS:         s.rt.ControllerUS,
-			HostRecvUS:          s.rt.HostRecv.Sub(r.start).Microseconds(),
-			State:               s.rt.State,
-			Mode:                s.rt.Mode,
-			CmdNum:              s.rt.CmdNum,
-			Positions:           s.rt.ActualPos[:dof],
-			Velocities:          s.rt.ActualVel[:dof],
-			Accelerations:       s.rt.ActualAcc[:dof],
-			TargetPositions:     s.rt.TargetPos[:dof],
-			TargetVelocities:    s.rt.TargetVel[:dof],
-			TargetAccelerations: s.rt.TargetAcc[:dof],
-			ActualCurrent:       s.rt.Current[:dof],
-			EstimatedTorque:     s.rt.Torque[:dof],
+		f.RealtimeSamples[i] = sampleJSON{
+			TimestampUS:         s.ControllerUS,
+			HostRecvUS:          s.HostRecv.Sub(r.start).Microseconds(),
+			State:               s.State,
+			Mode:                s.Mode,
+			CmdNum:              s.CmdNum,
+			Positions:           s.ActualPos[:dof],
+			Velocities:          s.ActualVel[:dof],
+			Accelerations:       s.ActualAcc[:dof],
+			TargetPositions:     s.TargetPos[:dof],
+			TargetVelocities:    s.TargetVel[:dof],
+			TargetAccelerations: s.TargetAcc[:dof],
+			ActualCurrent:       s.Current[:dof],
+			EstimatedTorque:     s.Torque[:dof],
 		}
-		if s.statusOK {
-			j.ErrorCode, j.WarnCode = &s.status.ErrorCode, &s.status.WarnCode
-			j.BrakeMask, j.EnableMask = &s.status.BrakeMask, &s.status.EnableMask
-		}
-		f.RealtimeSamples[i] = j
 	}
 	return f
 }
