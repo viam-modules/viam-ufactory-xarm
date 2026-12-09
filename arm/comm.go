@@ -1434,6 +1434,9 @@ func (x *xArm) getGripperSpeed(ctx context.Context) (uint16, error) {
 // Standard-gripper status register (0x0000).
 const standardGripperStatusReg uint16 = 0x0000
 
+// gripperErrorReg holds the gripper's error code; 0 means no error.
+const gripperErrorReg uint16 = 0x000F
+
 // gripperReadHeaderLen is the number of bytes ahead of the register payload in a
 // gripper-bus read response:
 // On a Modbus exception the function code comes back with its high bit set
