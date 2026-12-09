@@ -309,7 +309,7 @@ func TestMoveLogger(t *testing.T) {
 		test.That(t, l.begin(unaryInfo()), test.ShouldBeNil)
 		sendRealtime(t, ch, realtimeSample{})
 		test.That(t, l.begin(unaryInfo()), test.ShouldNotBeNil)
-		l.lastSample.Store(time.Now().Add(-reportStaleAfter - time.Second).UnixNano())
+		l.lastSample.Store(time.Now().Add(-realtimeStaleAfter - time.Second).UnixNano())
 		test.That(t, l.begin(unaryInfo()), test.ShouldBeNil)
 	})
 

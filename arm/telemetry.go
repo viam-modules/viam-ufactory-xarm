@@ -155,7 +155,7 @@ func (l *moveLogger) close() {
 }
 
 // begin starts recording a move. It returns nil when the logger is nil or
-// closed, or no sample arrived within reportStaleAfter; every moveRecord method
+// closed, or no sample arrived within realtimeStaleAfter; every moveRecord method
 // is safe on nil.
 func (l *moveLogger) begin(info moveInfo) *moveRecord {
 	if l == nil {
@@ -163,7 +163,7 @@ func (l *moveLogger) begin(info moveInfo) *moveRecord {
 	}
 	// Without samples the file says nothing about what the arm did, and the
 	// move would wait in memory until close for a sample to close it out.
-	if time.Since(time.Unix(0, l.lastSample.Load())) > reportStaleAfter {
+	if time.Since(time.Unix(0, l.lastSample.Load())) > realtimeStaleAfter {
 		return nil
 	}
 	info.waypoints = copyPositions(info.waypoints)
