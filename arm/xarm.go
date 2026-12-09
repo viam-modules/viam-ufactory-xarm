@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -171,6 +172,9 @@ type xArm struct {
 	proxyServer *http.Server
 	// richStream streams the controller's rich report; nil until NewXArm starts it.
 	richStream *richStream
+	// realtimeStream feeds moveLogger. Both are nil when telemetry is off.
+	realtimeStream *realtimeStream
+	moveLogger     *moveLogger
 
 	// below is all configuration things
 	dof    int
@@ -256,6 +260,9 @@ type Config struct {
 	TrajGen                   *TrajGenConfig `json:"trajectory_generator,omitempty"`
 	MeshDecimationRatios      []float64      `json:"mesh_decimation_ratios,omitempty"`
 	StreamLimitToleranceRatio float64        `json:"stream_limit_tolerance_ratio,omitempty"`
+
+	TelemetryEnabled    *bool  `json:"telemetry_enabled,omitempty"`
+	TelemetryOutputPath string `json:"telemetry_output_path,omitempty"`
 
 	StudioProxy     bool `json:"ufactory-studio-proxy,omitempty"`
 	StudioProxyPort int  `json:"ufactory-studio-proxy-port,omitempty"`
@@ -348,6 +355,21 @@ func (cfg *Config) maxBadJoint() int {
 		}
 	}
 	return maxJoint
+}
+
+func (cfg *Config) telemetryEnabled() bool {
+	return cfg.TelemetryEnabled == nil || *cfg.TelemetryEnabled
+}
+
+// telemetryDir defaults to the module's data directory, which survives restarts.
+func (cfg *Config) telemetryDir() string {
+	if cfg.TelemetryOutputPath != "" {
+		return cfg.TelemetryOutputPath
+	}
+	if dataDir := os.Getenv("VIAM_MODULE_DATA"); dataDir != "" {
+		return filepath.Join(dataDir, "telemetry")
+	}
+	return ""
 }
 
 func (cfg *Config) streamLimitToleranceRatio() float64 {
@@ -584,6 +606,21 @@ func NewXArm(ctx context.Context, name resource.Name,
 	x.richStream, err = newRichStream(ctx, richAddr(newConf.Host), logger)
 	if err != nil {
 		return nil, multierr.Combine(err, x.Close(ctx))
+	}
+
+	if newConf.telemetryEnabled() {
+		dir := newConf.telemetryDir()
+		if err := prepareTelemetryDir(dir); err != nil {
+			logger.Warnf("per-move telemetry is off: %v", err)
+		} else {
+			x.realtimeStream = newRealtimeStream(ctx, realtimeReportAddr(newConf.Host), telemetrySampleBuffer, logger)
+			x.moveLogger = newMoveLogger(moveLoggerConfig{
+				dir:          dir,
+				resourceName: name.Name,
+				armModel:     modelName,
+			}, x.realtimeStream.samples(), x.realtimeStream.Drops, logger)
+			x.moveLogger.start()
+		}
 	}
 
 	// Try to open a dedicated socket on port 503 for gripper-bus Modbus
