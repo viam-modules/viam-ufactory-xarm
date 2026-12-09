@@ -19,6 +19,10 @@ import (
 // The SDK calls it RT; its "real" report is port 30003, which has no targets.
 const defaultRealtimeReportPort = 30000
 
+// realtimeStaleAfter is how long the stream may go silent before it is
+// dropped. It is its own constant so it can be tuned apart from richStaleAfter.
+const realtimeStaleAfter = 2 * time.Second
+
 // Offsets into a real-time packet, counted from the length prefix, per the xArm
 // Python SDK's _Report30000DataStructure (xarm/core/utils/report.py). Each
 // joint array is seven little-endian float32s whatever the DOF; angles in radians.
@@ -109,7 +113,7 @@ func newRealtimeStream(ctx context.Context, addr string, buf int, logger logging
 		minLen:       realtimeMinLength,
 		maxLen:       realtimeMaxLength,
 		onPacket:     s.handlePacket,
-		staleAfter:   reportStaleAfter,
+		staleAfter:   realtimeStaleAfter,
 		retryInitial: reportRetryInitial,
 		retryCeiling: reportRetryCeiling,
 	}

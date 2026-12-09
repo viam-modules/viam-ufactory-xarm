@@ -13,9 +13,6 @@ import (
 
 const (
 	reportLengthSize = 4 // big-endian packet length, counted in the packet
-	// reportStaleAfter is how long a connection may go silent before it is
-	// dropped. Every report port sends several packets a second.
-	reportStaleAfter = 2 * time.Second
 	// The command socket on the same host is already up, so a dial succeeds
 	// or is refused almost at once.
 	reportDialTimeout  = time.Second

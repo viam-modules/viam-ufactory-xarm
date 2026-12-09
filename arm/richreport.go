@@ -20,6 +20,10 @@ import (
 // control path needs it, so the arm does not configure without it.
 const (
 	defaultRichPort = 30002
+	// richStaleAfter is how long the stream may go silent before it is dropped
+	// and how old a packet may be before readers stop trusting it. Packets
+	// arrive every 200 ms.
+	richStaleAfter = 2 * time.Second
 	// richFirstTimeout bounds how long startup waits for the first packet on
 	// a connection that is already open.
 	richFirstTimeout = time.Second
@@ -125,7 +129,7 @@ func newRichStream(ctx context.Context, addr string, logger logging.Logger) (*ri
 	s := &richStream{
 		addr:         addr,
 		logger:       logger,
-		staleAfter:   reportStaleAfter,
+		staleAfter:   richStaleAfter,
 		retryInitial: reportRetryInitial,
 		retryCeiling: reportRetryCeiling,
 	}
