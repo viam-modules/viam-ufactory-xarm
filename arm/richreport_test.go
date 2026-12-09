@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"math"
 	"net"
 	"os"
@@ -102,11 +103,16 @@ func TestReadyForMotion(t *testing.T) {
 	}
 }
 
+// readRichPacket reads one rich report packet into a fresh buffer.
+func readRichPacket(r io.Reader) ([]byte, error) {
+	return readPacket(r, make([]byte, richMaxLength), richMinLength, richMaxLength)
+}
+
 func TestReadReportPacket(t *testing.T) {
 	t.Run("reads exactly one packet", func(t *testing.T) {
 		first := buildRich(245, 0, 1, g1Load)
 		second := buildRich(245, 4, 0, reportedTCPLoad{})
-		pkt, err := readReportPacket(bytes.NewReader(append(append([]byte{}, first...), second...)))
+		pkt, err := readRichPacket(bytes.NewReader(append(append([]byte{}, first...), second...)))
 		test.That(t, err, test.ShouldBeNil)
 		test.That(t, pkt, test.ShouldResemble, first)
 	})
@@ -115,13 +121,13 @@ func TestReadReportPacket(t *testing.T) {
 		for _, n := range []uint32{richMinLength - 1, richMaxLength + 1} {
 			var prefix [4]byte
 			binary.BigEndian.PutUint32(prefix[:], n)
-			_, err := readReportPacket(bytes.NewReader(prefix[:]))
+			_, err := readRichPacket(bytes.NewReader(prefix[:]))
 			test.That(t, err, test.ShouldNotBeNil)
 		}
 	})
 
 	t.Run("truncated body", func(t *testing.T) {
-		_, err := readReportPacket(bytes.NewReader(buildRich(245, 0, 0, g1Load)[:200]))
+		_, err := readRichPacket(bytes.NewReader(buildRich(245, 0, 0, g1Load)[:200]))
 		test.That(t, err, test.ShouldNotBeNil)
 	})
 }
@@ -392,12 +398,12 @@ func TestRichRateOnHardware(t *testing.T) {
 
 	// The first packet may have been queued before we connected, so start
 	// timing from it rather than from the dial.
-	pkt, err := readReportPacket(conn)
+	pkt, err := readRichPacket(conn)
 	test.That(t, err, test.ShouldBeNil)
 	prev := time.Now()
 	intervals := make([]time.Duration, 0, packets)
 	for range packets {
-		pkt, err = readReportPacket(conn)
+		pkt, err = readRichPacket(conn)
 		test.That(t, err, test.ShouldBeNil)
 		now := time.Now()
 		intervals = append(intervals, now.Sub(prev))
