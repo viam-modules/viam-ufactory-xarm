@@ -2,6 +2,7 @@ package arm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -513,11 +514,78 @@ func (g *myGripper) moveG2(ctx context.Context, goal int) (uint16, error) {
 		}
 	}
 
+	status, err := g.writeG2Move(ctx, x, goal)
+	if !errors.Is(err, errG2MoveIgnored) && !errors.Is(err, errGripperFault) {
+		return status, err
+	}
+	g.logger.Warnf("%v; clearing gripper errors, re-enabling it and retrying the move", err)
+	if err := x.resetGripperError(ctx); err != nil {
+		return status, fmt.Errorf("reset gripper after a failed move: %w", err)
+	}
+	return g.writeG2Move(ctx, x, goal)
+}
+
+var (
+	errG2MoveIgnored = errors.New("gripper did not move")
+	errGripperFault  = errors.New("gripper reported a fault")
+)
+
+// writeG2Move issues one force block-write toward goal and waits for it to
+// finish. It fails with errG2MoveIgnored when the jaws never moved and are not
+// where the move should have left them.
+func (g *myGripper) writeG2Move(ctx context.Context, x *xArm, goal int) (uint16, error) {
 	if err := writeForceControlBlock(ctx, x, g.speed, g.force, uint32(goal)); err != nil { //nolint:gosec // goal is 0..850.
 		return 0, err
 	}
+	status, started, err := g.waitForStatus(ctx, gripperStatusTimeout)
+	if err != nil || started {
+		return status, err
+	}
+	pos, err := g.getPosition(ctx)
+	if err != nil {
+		return status, err
+	}
+	if g2MoveIgnored(status, pos, goal) {
+		return status, fmt.Errorf("%w toward %d: still at %d (status 0x%04x, %s)",
+			errG2MoveIgnored, goal, pos, status, g.registerDiagnostics(ctx))
+	}
+	return status, nil
+}
 
-	return g.waitForStatus(ctx, gripperStatusTimeout)
+// g2MoveIgnored reports whether a G2 move that never entered motion left the
+// jaws somewhere it should not have. Motion not starting is fine when the jaws
+// were already at the goal, or when a Grab finds them already holding an object
+// short of it. An Open that leaves them holding is not fine: that is the jaws
+// staying shut on what they hold.
+func g2MoveIgnored(status uint16, pos, goal int) bool {
+	if math.Abs(float64(pos-goal)) <= gripperGoalTolerance {
+		return false
+	}
+	closing := goal < pos
+	return !closing || status&gripperStateMask != gripperStateDetected
+}
+
+// registerDiagnostics describes the gripper's error code and enable flag for an
+// error message. The reads are best-effort: a failed read is reported in place
+// of its value.
+func (g *myGripper) registerDiagnostics(ctx context.Context) string {
+	x, err := g.bus()
+	if err != nil {
+		return err.Error()
+	}
+	read := func(name string, addr uint16) string {
+		r, err := x.readGripperRegisters(ctx, addr, 1)
+		switch {
+		case err != nil:
+			return fmt.Sprintf("%s read failed: %v", name, err)
+		case r.exception != 0:
+			return fmt.Sprintf("%s read rejected with Modbus exception 0x%02X", name, r.exception)
+		case len(r.words()) != 1:
+			return fmt.Sprintf("%s read: bad response %v", name, r.params)
+		}
+		return fmt.Sprintf("%s 0x%04x", name, r.words()[0])
+	}
+	return read("error code", gripperErrorReg) + ", " + read("enable", gripperEnableReg)
 }
 
 // atMoveG2Goal reports whether the jaws are already idle at goal, letting moveG2
@@ -536,40 +604,38 @@ func atMoveG2Goal(status uint16, pos, goal int) bool {
 // forced callers to sleep before IsHoldingSomething — immediately after the
 // write the gripper has not begun moving, so its status and position still
 // describe the previous pose. If motion never starts (already at the goal), the
-// SDKs give up after 20 polls and call it done; we do the same.
-func (g *myGripper) waitForStatus(ctx context.Context, timeout time.Duration) (uint16, error) {
+// SDKs give up after 20 polls and call it done; we do the same, and report
+// started=false so the caller can check where the jaws actually are.
+func (g *myGripper) waitForStatus(ctx context.Context, timeout time.Duration) (status uint16, started bool, err error) {
 	const pollInterval = 100 * time.Millisecond
 	const notStartedPolls = 20
 
-	started := false
 	notStarted := 0
 	deadline := time.Now().Add(timeout)
-	var status uint16
 
 	for time.Now().Before(deadline) {
 		if !utils.SelectContextOrWait(ctx, pollInterval) {
-			return status, ctx.Err()
+			return status, started, ctx.Err()
 		}
-		var err error
 		if status, err = g.getStatus(ctx); err != nil {
-			return status, err
+			return status, started, err
 		}
 		switch status & gripperStateMask {
 		case gripperStateFault:
-			return status, fmt.Errorf("gripper reported a fault (status 0x%04x)", status)
+			return status, started, fmt.Errorf("%w (status 0x%04x, %s)", errGripperFault, status, g.registerDiagnostics(ctx))
 		case gripperStateMotion:
 			started = true
 		default: // gripperStateStop or gripperStateDetected
 			if started {
-				return status, nil
+				return status, true, nil
 			}
 			notStarted++
 			if notStarted >= notStartedPolls {
-				return status, nil
+				return status, false, nil
 			}
 		}
 	}
-	return status, fmt.Errorf("gripper move did not complete within %s (status 0x%04x)", timeout, status)
+	return status, started, fmt.Errorf("gripper move did not complete within %s (status 0x%04x)", timeout, status)
 }
 
 func (g *myGripper) getStatus(ctx context.Context) (uint16, error) {
