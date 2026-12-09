@@ -21,7 +21,7 @@ import (
 // most fields, including configuration such as the TCP payload that the
 // command socket on port 502 has no register to read.
 const (
-	defaultReportPort = 30002
+	defaultRichPort = 30002
 	// reportStaleAfter bounds how old the latest packet may be before readers
 	// stop trusting it, and how long a connection may go silent before it is
 	// dropped. The controller pushes several packets a second, so a gap this
@@ -31,38 +31,38 @@ const (
 	// already connected by the time the stream starts, so a dial either
 	// succeeds or is refused almost at once.
 	reportDialTimeout = time.Second
-	// reportFirstTimeout bounds how long startup waits for the first packet on
+	// richFirstTimeout bounds how long startup waits for the first packet on
 	// a connection that is already open.
-	reportFirstTimeout = time.Second
+	richFirstTimeout   = time.Second
 	reportRetryInitial = 500 * time.Millisecond
 	reportRetryCeiling = 10 * time.Second
-	reportPollInterval = 50 * time.Millisecond
-	// reportConfirmTimeout bounds how long a caller waits for the report to
-	// reflect a command it just sent. Packets arrive every 200 ms, so this
+	richPollInterval   = 50 * time.Millisecond
+	// richConfirmTimeout bounds how long a caller waits for the rich report
+	// to reflect a command it just sent. Packets arrive every 200 ms, so this
 	// covers one missed packet, one sent just before the command took effect,
-	// and a poll interval. On hardware the report showed a mode change within
+	// and a poll interval. On hardware the rich report showed a mode change within
 	// 50-201 ms.
-	reportConfirmTimeout = 500 * time.Millisecond
+	richConfirmTimeout = 500 * time.Millisecond
 )
 
 // Byte offsets into a rich report packet, counted from the start of the
 // 4-byte length prefix. They match the xArm Python SDK's report parser
 // (xarm/x3/base.py, __handle_report_normal, which the rich parser runs first).
 const (
-	reportLengthSize       = 4
-	reportOffsetStateMode  = 4  // low nibble state, high nibble mode
-	reportOffsetCmdNum     = 5  // queued commands; big-endian uint16
-	reportOffsetBrake      = 87 // bit n set: joint n+1's brake is released
-	reportOffsetEnable     = 88 // bit n set: joint n+1's servo is enabled
-	reportOffsetErrorCode  = 89
-	reportOffsetWarnCode   = 90
-	reportOffsetTCPLoad    = 115 // mass kg, then center of gravity x, y, z mm; 4 x float32
-	reportOffsetCollisSens = 131
-	reportOffsetTeachSens  = 132
-	reportMinLength        = 133
+	reportLengthSize     = 4
+	richOffsetStateMode  = 4  // low nibble state, high nibble mode
+	richOffsetCmdNum     = 5  // queued commands; big-endian uint16
+	richOffsetBrake      = 87 // bit n set: joint n+1's brake is released
+	richOffsetEnable     = 88 // bit n set: joint n+1's servo is enabled
+	richOffsetErrorCode  = 89
+	richOffsetWarnCode   = 90
+	richOffsetTCPLoad    = 115 // mass kg, then center of gravity x, y, z mm; 4 x float32
+	richOffsetCollisSens = 131
+	richOffsetTeachSens  = 132
+	richMinLength        = 133
 	// Rich packets are about 600 bytes on current firmware; anything far larger
 	// means the stream is not framed where we think it is.
-	reportMaxLength = 4096
+	richMaxLength = 4096
 )
 
 var errNoReport = errors.New("no controller report received yet")
@@ -84,8 +84,8 @@ const (
 	reportStateSleeping = 2 // idle and ready for the next command
 )
 
-// controllerReport is the part of a rich report packet the module decodes.
-type controllerReport struct {
+// richReport is the part of a rich report packet the module decodes.
+type richReport struct {
 	State     byte
 	Mode      byte
 	CmdNum    uint16
@@ -102,7 +102,7 @@ type controllerReport struct {
 // first axes joints all have their servo enabled and brake released. This is
 // the Python SDK's is_ready check, minus its allowance for state 3, since a
 // paused arm ignores motion commands until it is set back to state 0.
-func (r controllerReport) readyForMotion(axes int) bool {
+func (r richReport) readyForMotion(axes int) bool {
 	if r.State != 0 && r.State != reportStateMoving && r.State != reportStateSleeping {
 		return false
 	}
@@ -110,13 +110,13 @@ func (r controllerReport) readyForMotion(axes int) bool {
 	return r.BrakeMask&want == want && r.EnableMask&want == want
 }
 
-// reportStream keeps a connection to a controller report port open in a
+// richStream keeps a connection to the rich report port open in a
 // background goroutine and holds the most recent packet.
 //
-// To expose another report field, decode it in decodeReport and add a reader
+// To expose another rich report field, decode it in decodeRich and add a reader
 // that goes through latestReport, like tcpLoad. Readers never touch the
 // network, so they are cheap to call from any code path.
-type reportStream struct {
+type richStream struct {
 	addr   string
 	logger logging.Logger
 
@@ -125,19 +125,19 @@ type reportStream struct {
 	retryInitial, retryCeiling time.Duration
 
 	mu       sync.RWMutex
-	latest   controllerReport
+	latest   richReport
 	received time.Time // zero until the first packet
 
 	cancel context.CancelFunc
 	done   chan struct{} // closed when run returns
 }
 
-// newReportStream connects to the report port at addr and streams from it
+// newRichStream connects to the rich report port at addr and streams from it
 // until close is called. The first connection is made before returning, so a
 // wrong host or a blocked port fails construction at once instead of showing
 // up later as missing data.
-func newReportStream(ctx context.Context, addr string, logger logging.Logger) (*reportStream, error) {
-	s := &reportStream{
+func newRichStream(ctx context.Context, addr string, logger logging.Logger) (*richStream, error) {
+	s := &richStream{
 		addr:         addr,
 		logger:       logger,
 		staleAfter:   reportStaleAfter,
@@ -151,7 +151,7 @@ func newReportStream(ctx context.Context, addr string, logger logging.Logger) (*
 }
 
 // start makes the first connection and hands it to the background goroutine.
-func (s *reportStream) start(ctx context.Context) error {
+func (s *richStream) start(ctx context.Context) error {
 	conn, err := s.dial(ctx)
 	if err != nil {
 		return fmt.Errorf("cannot connect to the controller report port %s: %w", s.addr, err)
@@ -166,7 +166,7 @@ func (s *reportStream) start(ctx context.Context) error {
 	return nil
 }
 
-func (s *reportStream) dial(ctx context.Context) (net.Conn, error) {
+func (s *richStream) dial(ctx context.Context) (net.Conn, error) {
 	ctx, cancel := context.WithTimeout(ctx, reportDialTimeout)
 	defer cancel()
 	var d net.Dialer
@@ -176,7 +176,7 @@ func (s *reportStream) dial(ctx context.Context) (net.Conn, error) {
 // close stops the background goroutine and waits for it to exit, so nothing
 // logs or holds a socket after the arm is closed. Safe to call on a nil
 // stream and more than once.
-func (s *reportStream) close() {
+func (s *richStream) close() {
 	if s == nil {
 		return
 	}
@@ -189,7 +189,7 @@ func (s *reportStream) close() {
 // normal path, not an exceptional one. Only losing a working connection is a
 // warning; retries stay at debug so a controller that stays down doesn't flood
 // the logs.
-func (s *reportStream) run(ctx context.Context, conn net.Conn) {
+func (s *richStream) run(ctx context.Context, conn net.Conn) {
 	backoff := s.retryInitial
 	for {
 		if conn != nil {
@@ -223,7 +223,7 @@ func (s *reportStream) run(ctx context.Context, conn net.Conn) {
 // stream reads packets from conn until it fails, then closes it. gotPacket
 // reports whether at least one packet was stored, which run uses to tell a
 // dropped connection from one that never delivered anything.
-func (s *reportStream) stream(ctx context.Context, conn net.Conn) (gotPacket bool, err error) {
+func (s *richStream) stream(ctx context.Context, conn net.Conn) (gotPacket bool, err error) {
 	defer func() { _ = conn.Close() }() //nolint:errcheck // read-only socket; nothing to recover on close
 	// Unblock the read below as soon as the stream is closed.
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() }) //nolint:errcheck
@@ -241,8 +241,8 @@ func (s *reportStream) stream(ctx context.Context, conn net.Conn) (gotPacket boo
 		}
 		// A packet that fails to decode means the stream has lost its framing,
 		// so reconnect rather than keep reading at the wrong offset.
-		var r controllerReport
-		if r, err = decodeReport(pkt); err != nil {
+		var r richReport
+		if r, err = decodeRich(pkt); err != nil {
 			return gotPacket, err
 		}
 		s.store(r)
@@ -253,7 +253,7 @@ func (s *reportStream) stream(ctx context.Context, conn net.Conn) (gotPacket boo
 	}
 }
 
-func (s *reportStream) store(r controllerReport) {
+func (s *richStream) store(r richReport) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.latest = r
@@ -262,7 +262,7 @@ func (s *reportStream) store(r controllerReport) {
 
 // waitForFirstReport waits up to timeout for a fresh packet, so callers right
 // after startup don't see errNoReport while the first packet is in flight.
-func (s *reportStream) waitForFirstReport(ctx context.Context, timeout time.Duration) error {
+func (s *richStream) waitForFirstReport(ctx context.Context, timeout time.Duration) error {
 	_, err := s.waitForReport(ctx, time.Time{}, timeout, nil)
 	return err
 }
@@ -275,17 +275,17 @@ func (s *reportStream) waitForFirstReport(ctx context.Context, timeout time.Dura
 // Packets arrive a few times a second, so a packet received just after since
 // may have been sent just before it. Callers that wait on the effect of a
 // command they sent should pass ok rather than trust the first packet.
-func (s *reportStream) waitForReport(
-	ctx context.Context, since time.Time, timeout time.Duration, ok func(controllerReport) bool,
-) (controllerReport, error) {
+func (s *richStream) waitForReport(
+	ctx context.Context, since time.Time, timeout time.Duration, ok func(richReport) bool,
+) (richReport, error) {
 	if s == nil {
-		return controllerReport{}, errNoReport
+		return richReport{}, errNoReport
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	t := time.NewTicker(reportPollInterval)
+	t := time.NewTicker(richPollInterval)
 	defer t.Stop()
-	var last controllerReport
+	var last richReport
 	for {
 		r, received, err := s.snapshot()
 		if err == nil {
@@ -309,7 +309,7 @@ func (s *reportStream) waitForReport(
 
 // latestReport returns a copy of the most recent packet, or an error if there
 // is none fresh enough to trust.
-func (s *reportStream) latestReport() (controllerReport, error) {
+func (s *richStream) latestReport() (richReport, error) {
 	r, _, err := s.snapshot()
 	return r, err
 }
@@ -318,27 +318,27 @@ func (s *reportStream) latestReport() (controllerReport, error) {
 // error if there is none fresh enough to trust. Every reader goes through it
 // so locking and staleness are handled in one place.
 //
-// Each call copies the whole controllerReport under the read lock, even when
+// Each call copies the whole richReport under the read lock, even when
 // the reader needs one field. That is cheap while the struct holds a few
 // fields; if readers become frequent or it grows (joint arrays, GPIO states),
 // switch readers to copying only their field while holding the lock.
-func (s *reportStream) snapshot() (controllerReport, time.Time, error) {
+func (s *richStream) snapshot() (richReport, time.Time, error) {
 	if s == nil {
-		return controllerReport{}, time.Time{}, errNoReport
+		return richReport{}, time.Time{}, errNoReport
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.received.IsZero() {
-		return controllerReport{}, time.Time{}, errNoReport
+		return richReport{}, time.Time{}, errNoReport
 	}
 	if age := time.Since(s.received); age > s.staleAfter {
-		return controllerReport{}, time.Time{}, fmt.Errorf("latest controller report is %v old", age.Round(time.Millisecond))
+		return richReport{}, time.Time{}, fmt.Errorf("latest controller report is %v old", age.Round(time.Millisecond))
 	}
 	return s.latest, s.received, nil
 }
 
 // tcpLoad returns the payload the controller is currently compensating for.
-func (s *reportStream) tcpLoad() (reportedTCPLoad, error) {
+func (s *richStream) tcpLoad() (reportedTCPLoad, error) {
 	r, err := s.latestReport()
 	if err != nil {
 		return reportedTCPLoad{}, err
@@ -354,8 +354,8 @@ func readReportPacket(r io.Reader) ([]byte, error) {
 		return nil, err
 	}
 	n := binary.BigEndian.Uint32(prefix[:])
-	if n < reportMinLength || n > reportMaxLength {
-		return nil, fmt.Errorf("report length %d outside [%d, %d]", n, reportMinLength, reportMaxLength)
+	if n < richMinLength || n > richMaxLength {
+		return nil, fmt.Errorf("report length %d outside [%d, %d]", n, richMinLength, richMaxLength)
 	}
 	pkt := make([]byte, n)
 	copy(pkt, prefix[:])
@@ -365,41 +365,41 @@ func readReportPacket(r io.Reader) ([]byte, error) {
 	return pkt, nil
 }
 
-// decodeReport parses a packet from readReportPacket. It rejects the same
+// decodeRich parses a packet from readReportPacket. It rejects the same
 // out-of-range values the Python SDK does, since those mean a misframed or
 // corrupt packet rather than a real controller state.
-func decodeReport(pkt []byte) (controllerReport, error) {
-	if len(pkt) < reportMinLength {
-		return controllerReport{}, fmt.Errorf("report is %d bytes, need at least %d", len(pkt), reportMinLength)
+func decodeRich(pkt []byte) (richReport, error) {
+	if len(pkt) < richMinLength {
+		return richReport{}, fmt.Errorf("report is %d bytes, need at least %d", len(pkt), richMinLength)
 	}
-	r := controllerReport{
-		State:      pkt[reportOffsetStateMode] & 0x0F,
-		Mode:       pkt[reportOffsetStateMode] >> 4,
-		CmdNum:     binary.BigEndian.Uint16(pkt[reportOffsetCmdNum:]),
-		ErrorCode:  pkt[reportOffsetErrorCode],
-		WarnCode:   pkt[reportOffsetWarnCode],
-		BrakeMask:  pkt[reportOffsetBrake],
-		EnableMask: pkt[reportOffsetEnable],
+	r := richReport{
+		State:      pkt[richOffsetStateMode] & 0x0F,
+		Mode:       pkt[richOffsetStateMode] >> 4,
+		CmdNum:     binary.BigEndian.Uint16(pkt[richOffsetCmdNum:]),
+		ErrorCode:  pkt[richOffsetErrorCode],
+		WarnCode:   pkt[richOffsetWarnCode],
+		BrakeMask:  pkt[richOffsetBrake],
+		EnableMask: pkt[richOffsetEnable],
 		TCPLoad: reportedTCPLoad{
-			MassKg: reportFloat32(pkt, reportOffsetTCPLoad),
+			MassKg: richFloat32(pkt, richOffsetTCPLoad),
 			CenterOfGravityMM: r3.Vector{
-				X: reportFloat32(pkt, reportOffsetTCPLoad+4),
-				Y: reportFloat32(pkt, reportOffsetTCPLoad+8),
-				Z: reportFloat32(pkt, reportOffsetTCPLoad+12),
+				X: richFloat32(pkt, richOffsetTCPLoad+4),
+				Y: richFloat32(pkt, richOffsetTCPLoad+8),
+				Z: richFloat32(pkt, richOffsetTCPLoad+12),
 			},
 		},
 	}
-	if r.State > 9 || r.Mode > 11 || pkt[reportOffsetCollisSens] > 5 || pkt[reportOffsetTeachSens] > 5 {
-		return controllerReport{}, fmt.Errorf("report has out-of-range fields (state=%d mode=%d collision_sens=%d teach_sens=%d)",
-			r.State, r.Mode, pkt[reportOffsetCollisSens], pkt[reportOffsetTeachSens])
+	if r.State > 9 || r.Mode > 11 || pkt[richOffsetCollisSens] > 5 || pkt[richOffsetTeachSens] > 5 {
+		return richReport{}, fmt.Errorf("report has out-of-range fields (state=%d mode=%d collision_sens=%d teach_sens=%d)",
+			r.State, r.Mode, pkt[richOffsetCollisSens], pkt[richOffsetTeachSens])
 	}
 	return r, nil
 }
 
-func reportFloat32(pkt []byte, off int) float64 {
+func richFloat32(pkt []byte, off int) float64 {
 	return float64(math.Float32frombits(binary.LittleEndian.Uint32(pkt[off : off+4])))
 }
 
-func reportAddr(host string) string {
-	return net.JoinHostPort(host, strconv.Itoa(defaultReportPort))
+func richAddr(host string) string {
+	return net.JoinHostPort(host, strconv.Itoa(defaultRichPort))
 }

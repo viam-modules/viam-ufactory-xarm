@@ -22,7 +22,7 @@ type tcpPayload struct {
 
 // presetToleranceKg is how far the controller's payload mass may be from the
 // mounted gripper's preset and still count as that preset. Studio presets,
-// spec-sheet weights and the report's float32 values differ by tens of grams.
+// spec-sheet weights and the rich report's float32 values differ by tens of grams.
 const presetToleranceKg = 0.05
 
 // gripperPreset is the payload a UFACTORY gripper puts on the flange. It is only
@@ -70,7 +70,7 @@ func presetFor(gripperModel string, detected detectedGripper) (gripperPreset, bo
 // so a gripper never switches controller modes underneath a running motion.
 // The check runs on the next manual-mode entry, or on the next start() that
 // re-asserts the motion mode (after Stop, a cleared error, leaving manual mode,
-// or a controller reboot); start() skips it while the controller report shows
+// or a controller reboot); start() skips it while the rich report shows
 // the arm already in that mode and ready. It
 // returns a release func for the gripper's Close.
 func registerGripperPreset(a arm.Arm, gripperModel string, detected detectedGripper, logger logging.Logger) func() {
@@ -140,18 +140,18 @@ func formatPayload(p *tcpPayload) string {
 		p.MassKg, p.CenterOfGravityMM.X, p.CenterOfGravityMM.Y, p.CenterOfGravityMM.Z)
 }
 
-// reportedTCPLoad returns the controller's current payload from the report
-// stream. Right after startup the first packet may still be in flight, so it
+// reportedTCPLoad returns the controller's current payload from the rich
+// report. Right after startup the first packet may still be in flight, so it
 // waits briefly for it; a stream that has gone stale fails at once.
 func (x *xArm) reportedTCPLoad(ctx context.Context) (reportedTCPLoad, error) {
-	load, err := x.report.tcpLoad()
-	if !errors.Is(err, errNoReport) || x.report == nil {
+	load, err := x.richStream.tcpLoad()
+	if !errors.Is(err, errNoReport) || x.richStream == nil {
 		return load, err
 	}
-	if err := x.report.waitForFirstReport(ctx, reportFirstTimeout); err != nil {
+	if err := x.richStream.waitForFirstReport(ctx, richFirstTimeout); err != nil {
 		return reportedTCPLoad{}, err
 	}
-	return x.report.tcpLoad()
+	return x.richStream.tcpLoad()
 }
 
 // ensureTCPPayload reads the controller's payload and sends the gripper
