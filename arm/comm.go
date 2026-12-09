@@ -114,7 +114,7 @@ func (c *cmd) bytes() []byte {
 type modbusConn struct {
 	addr    string // host:port
 	logger  logging.Logger
-	onReset func() // optional callback invoked after the socket is reset (used by cmdConn to clear x.payloadChecked)
+	onReset func() // optional callback invoked after the socket is reset
 
 	lock sync.Mutex
 	conn net.Conn
@@ -271,6 +271,15 @@ func (x *xArm) send(ctx context.Context, c cmd, checkError bool) (cmd, error) {
 
 func (x *xArm) getErrorParams(ctx context.Context) ([]byte, error) {
 	return x.cmdConn.getErrorParams(ctx)
+}
+
+// forgetControllerState marks the settings this driver pushes to the controller as possibly
+// lost. A dropped socket is how a controller reboot shows up, and a reboot reverts the TCP
+// payload and the gripper's speed and control mode, so the next start() re-checks the payload
+// and the next setupGripper clears the control mode and re-applies the configured speed.
+func (x *xArm) forgetControllerState() {
+	x.payloadChecked.Store(false)
+	x.gripperControlMode.Store(true)
 }
 
 func (x *xArm) connect(ctx context.Context) error {
