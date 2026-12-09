@@ -1354,6 +1354,7 @@ const (
 	gripperSpeedReg       uint16 = 0x0303 // Fn303 position-mode speed
 	gripperControlModeReg uint16 = 0x0C00 // FnC00, first word of the force-control block
 	gripperEnableReg      uint16 = 0x0100
+	gripperResetErrorReg  uint16 = 0x0109
 	gripperModeReg        uint16 = 0x0101
 	gripperTargetPosReg   uint16 = 0x0700
 	gripperCurrentPosReg  uint16 = 0x0702
@@ -1393,6 +1394,16 @@ func (x *xArm) writeGripperRegisters(ctx context.Context, addr uint16, values []
 		x.gripperSpeed.Store(uint32(first))
 	}
 	return nil
+}
+
+// resetGripperError clears the gripper's latched error, which leaves it
+// disabled, and enables it again. It is the SDK's clean_gripper_error followed
+// by set_gripper_enable.
+func (x *xArm) resetGripperError(ctx context.Context) error {
+	if err := x.writeGripperRegisters(ctx, gripperResetErrorReg, []uint16{1}); err != nil {
+		return err
+	}
+	return x.enableGripper(ctx)
 }
 
 func (x *xArm) enableGripper(ctx context.Context) error {

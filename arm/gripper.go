@@ -2,6 +2,7 @@ package arm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -513,10 +514,29 @@ func (g *myGripper) moveG2(ctx context.Context, goal int) (uint16, error) {
 		}
 	}
 
+	status, err := g.writeG2Move(ctx, x, goal)
+	if !errors.Is(err, errG2MoveIgnored) && !errors.Is(err, errGripperFault) {
+		return status, err
+	}
+	g.logger.Warnf("%v; clearing gripper errors, re-enabling it and retrying the move", err)
+	if err := x.resetGripperError(ctx); err != nil {
+		return status, fmt.Errorf("reset gripper after a failed move: %w", err)
+	}
+	return g.writeG2Move(ctx, x, goal)
+}
+
+var (
+	errG2MoveIgnored = errors.New("gripper did not move")
+	errGripperFault  = errors.New("gripper reported a fault")
+)
+
+// writeG2Move issues one force block-write toward goal and waits for it to
+// finish. It fails with errG2MoveIgnored when the jaws never moved and are not
+// where the move should have left them.
+func (g *myGripper) writeG2Move(ctx context.Context, x *xArm, goal int) (uint16, error) {
 	if err := writeForceControlBlock(ctx, x, g.speed, g.force, uint32(goal)); err != nil { //nolint:gosec // goal is 0..850.
 		return 0, err
 	}
-
 	status, started, err := g.waitForStatus(ctx, gripperStatusTimeout)
 	if err != nil || started {
 		return status, err
@@ -526,8 +546,8 @@ func (g *myGripper) moveG2(ctx context.Context, goal int) (uint16, error) {
 		return status, err
 	}
 	if g2MoveIgnored(status, pos, goal) {
-		return status, fmt.Errorf("gripper did not move toward %d: still at %d (status 0x%04x, %s)",
-			goal, pos, status, g.registerDiagnostics(ctx))
+		return status, fmt.Errorf("%w toward %d: still at %d (status 0x%04x, %s)",
+			errG2MoveIgnored, goal, pos, status, g.registerDiagnostics(ctx))
 	}
 	return status, nil
 }
@@ -602,7 +622,7 @@ func (g *myGripper) waitForStatus(ctx context.Context, timeout time.Duration) (s
 		}
 		switch status & gripperStateMask {
 		case gripperStateFault:
-			return status, started, fmt.Errorf("gripper reported a fault (status 0x%04x)", status)
+			return status, started, fmt.Errorf("%w (status 0x%04x, %s)", errGripperFault, status, g.registerDiagnostics(ctx))
 		case gripperStateMotion:
 			started = true
 		default: // gripperStateStop or gripperStateDetected
