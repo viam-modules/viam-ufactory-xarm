@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -169,8 +170,11 @@ type xArm struct {
 	motion      motion.Service
 	trajGen     mlmodel.Service
 	proxyServer *http.Server
-	// report streams the controller's rich report; nil until NewXArm starts it.
-	report *reportStream
+	// richStream streams the controller's rich report; nil until NewXArm starts it.
+	richStream *richStream
+	// realtimeStream feeds moveLogger. Both are nil when telemetry is off.
+	realtimeStream *realtimeStream
+	moveLogger     *moveLogger
 
 	// below is all configuration things
 	dof    int
@@ -183,11 +187,13 @@ type xArm struct {
 	acceleration float64    // acceleration= joint radians per second increase per second
 
 	// gripperControlMode records whether the gripper's FnCxx block-write control mode may be
-	// enabled. Only graspWithTorque turns it on, but it survives a process restart, so it starts
-	// out true and the first gripper setup clears it.
+	// enabled. Only graspWithTorque turns it on, but it survives a process restart and its state
+	// is unknown after a controller reboot, so it is set on every connection reset and the next
+	// gripper setup clears it.
 	gripperControlMode atomic.Bool
 	// gripperSpeed is the last speed written to the gripper's Fn303 register, or 0 if none was
-	// ever set. Clearing the FnCxx control mode resets Fn303, so we need this to put it back.
+	// ever set. Clearing the FnCxx control mode and rebooting the controller both reset Fn303,
+	// so we need this to put it back.
 	gripperSpeed atomic.Uint32
 
 	// ftEnabled records whether F/T sampling was ever turned on. An F/T fault makes the
@@ -254,6 +260,9 @@ type Config struct {
 	TrajGen                   *TrajGenConfig `json:"trajectory_generator,omitempty"`
 	MeshDecimationRatios      []float64      `json:"mesh_decimation_ratios,omitempty"`
 	StreamLimitToleranceRatio float64        `json:"stream_limit_tolerance_ratio,omitempty"`
+
+	TelemetryEnabled    *bool  `json:"telemetry_enabled,omitempty"`
+	TelemetryOutputPath string `json:"telemetry_output_path,omitempty"`
 
 	StudioProxy     bool `json:"ufactory-studio-proxy,omitempty"`
 	StudioProxyPort int  `json:"ufactory-studio-proxy-port,omitempty"`
@@ -346,6 +355,21 @@ func (cfg *Config) maxBadJoint() int {
 		}
 	}
 	return maxJoint
+}
+
+func (cfg *Config) telemetryEnabled() bool {
+	return cfg.TelemetryEnabled == nil || *cfg.TelemetryEnabled
+}
+
+// telemetryDir defaults to the module's data directory, which survives restarts.
+func (cfg *Config) telemetryDir() string {
+	if cfg.TelemetryOutputPath != "" {
+		return cfg.TelemetryOutputPath
+	}
+	if dataDir := os.Getenv("VIAM_MODULE_DATA"); dataDir != "" {
+		return filepath.Join(dataDir, "telemetry")
+	}
+	return ""
 }
 
 func (cfg *Config) streamLimitToleranceRatio() float64 {
@@ -534,11 +558,9 @@ func NewXArm(ctx context.Context, name resource.Name,
 		acceleration: utils.DegToRad(float64(newConf.acceleration())),
 		speed:        utils.DegToRad(float64(newConf.speed())),
 	}
-	x.cmdConn = newModbusConn(newConf.host(), logger, func() {
-		x.payloadChecked.Store(false)
-	})
+	x.cmdConn = newModbusConn(newConf.host(), logger, x.forgetControllerState)
 	x.gripperConn = x.cmdConn // overwritten below if port 503 connects
-	x.gripperControlMode.Store(true)
+	x.forgetControllerState()
 
 	if newConf.Motion != "" {
 		if deps == nil {
@@ -581,9 +603,24 @@ func NewXArm(ctx context.Context, name resource.Name,
 
 	// Started right after the command socket so its first packet arrives while
 	// hardware detection runs.
-	x.report, err = newReportStream(ctx, reportAddr(newConf.Host), logger)
+	x.richStream, err = newRichStream(ctx, richAddr(newConf.Host), logger)
 	if err != nil {
 		return nil, multierr.Combine(err, x.Close(ctx))
+	}
+
+	if newConf.telemetryEnabled() {
+		dir := newConf.telemetryDir()
+		if err := prepareTelemetryDir(dir); err != nil {
+			logger.Warnf("per-move telemetry is off: %v", err)
+		} else {
+			x.realtimeStream = newRealtimeStream(ctx, realtimeReportAddr(newConf.Host), telemetrySampleBuffer, logger)
+			x.moveLogger = newMoveLogger(moveLoggerConfig{
+				dir:          dir,
+				resourceName: name.Name,
+				armModel:     modelName,
+			}, x.realtimeStream.samples(), x.realtimeStream.Drops, logger)
+			x.moveLogger.start()
+		}
 	}
 
 	// Try to open a dedicated socket on port 503 for gripper-bus Modbus
@@ -592,7 +629,7 @@ func NewXArm(ctx context.Context, name resource.Name,
 	// main socket. Falls back to the shared port-502 connection if 503 is
 	// not reachable — behavior then matches a single-socket build.
 	gripperAddr := fmt.Sprintf("%s:%d", newConf.Host, defaultGripperPort)
-	gripperConn := newModbusConn(gripperAddr, logger, nil)
+	gripperConn := newModbusConn(gripperAddr, logger, x.forgetControllerState)
 	if err := gripperConn.connect(ctx); err != nil {
 		logger.Warnf("could not open port %d for gripper Modbus, falling back to shared port %d (gripper writes will contend with arm traffic): %v",
 			defaultGripperPort, defaultPort, err)

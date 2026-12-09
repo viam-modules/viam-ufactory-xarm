@@ -19,6 +19,7 @@ This module is particularly useful in applications that require an xArm to be op
   - [Error Handling](#error-handling)
   - [Arm State](#arm-state)
   - [DoCommand Reference](#docommand-reference)
+  - [Move Telemetry](#move-telemetry)
   - [UFactory Studio Proxy](#ufactory-studio-proxy)
 - [Gripper payload defaults](#gripper-payload-defaults)
 - [Gripper](#gripper)
@@ -63,6 +64,8 @@ Copy and paste the following attributes into your JSON configuration:
 | `trajectory_generator` | object | Optional | — | Configuration for an external [trajectory generator](#trajectory-generator) ML model service. |
 | `ufactory-studio-proxy` | bool | Optional | `false` | When `true`, starts a local reverse proxy to the arm's UFactory Studio web UI. See [UFactory Studio Proxy](#ufactory-studio-proxy). |
 | `ufactory-studio-proxy-port` | int | Optional | `18333` | Local port for the Studio proxy. |
+| `telemetry_enabled` | bool | Optional | `true` | Writes one [telemetry](#move-telemetry) file per move. Set `false` to turn it off, which also skips the connection to the controller's real-time port. |
+| `telemetry_output_path` | string | Optional | `$VIAM_MODULE_DATA/telemetry` | Directory the telemetry files are written to. |
 
 ### Networking
 
@@ -292,6 +295,52 @@ xArmComponent.DoCommand(ctx, map[string]interface{}{"exit_manual_mode": true})
 > Ensure the arm's payload and mounting orientation are correctly configured in UFACTORY Studio before entering manual mode, or gravity compensation will be inaccurate and the arm may drift. See [Gripper payload defaults](#gripper-payload-defaults) for the payload the module assumes.
 
 Entering manual mode fails if the controller doesn't reach it, and the error says why. Entering it while the arm touches something, such as the table or a fixture, typically raises controller error C37 (Abnormal Motion in Manual Mode): as the arm goes compliant, the contact moves it in a way the controller doesn't expect, so it stops the arm and leaves it stiff. Move the arm clear of the contact and enter manual mode again.
+
+### Move Telemetry
+
+Every move writes one JSON file to `telemetry_output_path`, named `<move_id>_<arm name>_realtime_trajectory.json` as the UR module's files are. Key names match the UR module's telemetry files where the data is the same. Samples cover each move from when it begins until it returns.
+
+**Top level**
+
+| Key | Type | Meaning |
+|---|---|---|
+| `move_id` | string | Random UUID chosen when the move begins; also in the file name |
+| `timestamp` | string | Move start, RFC 3339 UTC |
+| `end_timestamp` | string | When the move returned, RFC 3339 UTC |
+| `robot_model` | string | e.g. `xArm6` |
+| `resource_name` | string | The arm's name |
+| `kind` | string | `unary`, `direct` or `streamed` |
+| `planner` | string | What timed the steps: `raw`, `trajgen`, `none` (sent as given) or `caller` (streamed) |
+| `configuration` | object, optional | `max_velocity_rad_per_sec` and `max_acceleration_rad_per_sec2`, one value per joint: the limits the move was planned with. Absent when the module applied no limits (streamed, `interpolate: false`) |
+| `error` | string, optional | The error the move returned |
+| `waypoints_rad` | `[][]float`, optional | The goals the caller asked for. Absent for streamed moves, where they are the same as `planned_trajectory` |
+| `planned_trajectory` | array | Every step: `positions_rad` and `time_from_start_sec` |
+| `sends` | array | One per step sent; see below |
+| `realtime_samples` | array | One per 250 Hz packet from the controller's real-time port (30000, firmware 2.1.0 or later); see below |
+| `realtime_drops` | int | Samples lost because the module fell behind, between the move's start and the file being written |
+
+**`sends[]`**: times are µs since the move's start, on the host's monotonic clock. `sent_us − intended_us` is how late a send was.
+
+| Key | Meaning |
+|---|---|
+| `step` | Index into `planned_trajectory` |
+| `received_us` | Streamed only: when the step's batch came off the stream |
+| `intended_us` | When the step was due |
+| `sent_us` | When the send to the controller returned |
+
+**`realtime_samples[]`**: joint arrays have one value per joint. A dropped connection or controller restart shows as a jump in `timestamp_us`.
+
+| Key | Meaning |
+|---|---|
+| `timestamp_us` | Controller clock, µs |
+| `host_recv_us` | When the host read the packet, µs since the move's start |
+| `state`, `mode` | Controller state and motion mode |
+| `cmd_num` | Commands queued in the controller |
+| `positions_rad`, `velocities_rad_per_sec`, `accelerations_rad_per_sec2` | Measured joint motion |
+| `target_positions_rad`, `target_velocities_rad_per_sec`, `target_accelerations_rad_per_sec2` | The controller's target; in servo mode, the last step sent |
+| `actual_current`, `estimated_torque` | Per-joint current and torque, as the controller reports them |
+
+A move only gets a file while the real-time port is sending samples. On a controller without the port, or when no sample has arrived for 2 seconds, moves run without telemetry.
 
 ### UFactory Studio Proxy
 

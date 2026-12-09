@@ -114,7 +114,7 @@ func (c *cmd) bytes() []byte {
 type modbusConn struct {
 	addr    string // host:port
 	logger  logging.Logger
-	onReset func() // optional callback invoked after the socket is reset (used by cmdConn to clear x.payloadChecked)
+	onReset func() // optional callback invoked after the socket is reset
 
 	lock sync.Mutex
 	conn net.Conn
@@ -273,6 +273,15 @@ func (x *xArm) getErrorParams(ctx context.Context) ([]byte, error) {
 	return x.cmdConn.getErrorParams(ctx)
 }
 
+// forgetControllerState marks the settings this driver pushes to the controller as possibly
+// lost. A dropped socket is how a controller reboot shows up, and a reboot reverts the TCP
+// payload and the gripper's speed and control mode, so the next start() re-checks the payload
+// and the next setupGripper clears the control mode and re-applies the configured speed.
+func (x *xArm) forgetControllerState() {
+	x.payloadChecked.Store(false)
+	x.gripperControlMode.Store(true)
+}
+
 func (x *xArm) connect(ctx context.Context) error {
 	return x.cmdConn.connect(ctx)
 }
@@ -405,8 +414,8 @@ func (x *xArm) toggleServos(ctx context.Context, enable bool) error {
 }
 
 // markStateWrite records that a command that can change the controller's mode
-// or state was just sent, so readers of the report stream wait for a packet
-// that arrived after it. Call it whether or not the command succeeded: a
+// or state was just sent, so readers of richStream wait for a packet that
+// arrived after it. Call it whether or not the command succeeded: a
 // failed command may still have been applied.
 func (x *xArm) markStateWrite() {
 	now := time.Now()
@@ -422,14 +431,14 @@ func (x *xArm) lastStateWrite() time.Time {
 	return time.Time{}
 }
 
-// reportAfterStateWrite returns the first report packet received after the
-// last markStateWrite, waiting up to reportConfirmTimeout for it.
-func (x *xArm) reportAfterStateWrite(ctx context.Context) (controllerReport, error) {
-	return x.report.waitForReport(ctx, x.lastStateWrite(), reportConfirmTimeout, nil)
+// reportAfterStateWrite returns the first rich report packet received after the
+// last markStateWrite, waiting up to richConfirmTimeout for it.
+func (x *xArm) reportAfterStateWrite(ctx context.Context) (richReport, error) {
+	return x.richStream.waitForReport(ctx, x.lastStateWrite(), richConfirmTimeout, nil)
 }
 
 // start puts the arm in servo mode, or position mode when direct, ready for
-// motion. It skips the setup when the report stream shows the arm is already
+// motion. It skips the setup when the rich report shows the arm is already
 // there.
 func (x *xArm) start(ctx context.Context, direct bool) error {
 	mode := byte(servoMotionMode)
@@ -448,7 +457,7 @@ func (x *xArm) start(ctx context.Context, direct bool) error {
 }
 
 // setupMotion clears errors, enables the servos and puts the arm in mode with
-// state 0, whatever the report stream says it is in.
+// state 0, whatever the rich report says it is in.
 func (x *xArm) setupMotion(ctx context.Context, mode byte) error {
 	if err := x.checkReadyState(ctx, false); err != nil {
 		return err
@@ -475,27 +484,27 @@ func (x *xArm) setupMotion(ctx context.Context, mode byte) error {
 	return x.confirmMode(ctx, mode)
 }
 
-// confirmMode waits for the report stream to show the controller in mode and
+// confirmMode waits for the rich report to show the controller in mode and
 // ready for motion. The commands that set a mode succeed before the controller
 // has run the mode, so a fault the mode itself triggers only shows up here: it
-// fails if the report shows a controller error, or after reportConfirmTimeout
+// fails if the rich report shows a controller error, or after richConfirmTimeout
 // still shows another mode or an arm that is not ready, such as one whose
 // servos are still disabled after an e-stop.
 //
-// When the stream is unavailable it only warns, since that says nothing about
-// the arm, and the module must keep working without the report port.
+// When richStream is unavailable it only warns, since that says nothing about
+// the arm, and the module must keep working without the rich report port.
 func (x *xArm) confirmMode(ctx context.Context, mode byte) error {
 	since := x.lastStateWrite()
-	r, err := x.report.waitForReport(ctx, since, reportConfirmTimeout, func(r controllerReport) bool {
+	r, err := x.richStream.waitForReport(ctx, since, richConfirmTimeout, func(r richReport) bool {
 		return (r.Mode == mode && r.readyForMotion(x.dof)) || r.ErrorCode != 0
 	})
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if _, streamErr := x.report.latestReport(); streamErr != nil {
+		if _, streamErr := x.richStream.latestReport(); streamErr != nil {
 			x.logger.Warnf("cannot confirm the arm switched to mode %d, controller report unavailable: %v", mode, err)
-			return nil //nolint:nilerr // an unavailable report stream must not fail the mode change
+			return nil //nolint:nilerr // an unavailable rich report must not fail the mode change
 		}
 		// A fault raised and then cleared by a concurrent checkReadyState
 		// leaves the arm stopped with no error code to show, so point at the
@@ -585,7 +594,10 @@ func (x *xArm) exitManualMode(ctx context.Context) error {
 // Close shuts down the arm servos and engages brakes.
 func (x *xArm) Close(ctx context.Context) error {
 	x.manualExit.cancel()
-	x.report.close()
+	// The move logger reads from both streams, so it closes first.
+	x.moveLogger.close()
+	x.realtimeStream.close()
+	x.richStream.close()
 	if x.proxyServer != nil {
 		x.stopProxy()
 	}
@@ -646,12 +658,18 @@ func (x *xArm) internalMoveThroughJointPositions(
 	}
 
 	armRawSteps := positions
+	info := moveInfo{kind: moveKindUnary, planner: plannerNone, dof: x.dof, moveHZ: mo.moveHZ, waypoints: positions}
+	if mo.direct {
+		// The controller plans position-mode moves at these limits.
+		info.kind = moveKindDirect
+		info.speed, info.acceleration = mo.speed, mo.acceleration
+	}
 	if x.trajGen != nil {
 		curPos, err := x.JointPositions(ctx, nil)
 		if err != nil {
 			return err
 		}
-		trajSteps, err := x.createTrajGenSteps(ctx, curPos, positions)
+		trajSteps, speed, accel, err := x.createTrajGenSteps(ctx, curPos, positions)
 		if err != nil {
 			return err
 		}
@@ -660,6 +678,7 @@ func (x *xArm) internalMoveThroughJointPositions(
 			return nil
 		}
 		armRawSteps = trajSteps
+		info.planner, info.speed, info.acceleration = plannerTrajGen, speed, accel
 	} else if !mo.direct && mo.interpolate {
 		curPos, err := x.JointPositions(ctx, nil)
 		if err != nil {
@@ -669,9 +688,14 @@ func (x *xArm) internalMoveThroughJointPositions(
 		if err != nil {
 			return err
 		}
+		info.planner, info.speed, info.acceleration = plannerRaw, mo.speed, mo.acceleration
 	}
 
-	return x.executeInputs(ctx, armRawSteps, mo)
+	info.steps = armRawSteps
+	mv := x.moveLogger.begin(info)
+	err := x.executeInputs(ctx, armRawSteps, mo, mv)
+	mv.finish(err)
+	return err
 }
 
 // MoveThroughJointPositionsStreamed executes a trajectory that arrives incrementally over a channel,
@@ -690,7 +714,7 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 	batches <-chan []arm.TrajectoryPoint,
 	responses chan<- arm.Response,
 	extra map[string]any,
-) error {
+) (err error) {
 	// Register as the single in-flight operation, as the unary path does. A `Stop` calls `opMgr.New`
 	// again, which cancels the `ctx` returned here and drops us out of the paced wait.
 	ctx, done := x.opMgr.New(ctx)
@@ -701,7 +725,7 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 	// we ignore a `direct` setting from `extra`.
 	mo.direct = false
 
-	// start() trusts the report stream, which can trail the controller by a packet, so an arm that
+	// start() trusts the rich report, which can trail the controller by a packet, so an arm that
 	// just dropped out of motion-ready (after a rejected stream, a parameter change, etc.) could
 	// silently ignore every setpoint. Check the arm itself, as the unary path does.
 	if err := x.checkReadyState(ctx, true); err != nil {
@@ -712,6 +736,9 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 		return err
 	}
 
+	mv := x.moveLogger.begin(moveInfo{kind: moveKindStreamed, planner: plannerCaller, dof: x.dof})
+	defer func() { mv.finish(err) }()
+
 	// Point times are relative to the start of the motion; the first point is at t=0. We anchor
 	// wall-clock to the moment we send the point that starts the arm moving and schedule every later
 	// send for `anchor` plus the point's `Time`, which follows the trajectory's own clock rather than
@@ -719,6 +746,8 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 	// because the producer is starving us, sends immediately with no wait; the arm holds its last
 	// setpoint until we catch up. Keeping the arm fed is the caller's contract, not ours to repair.
 	var anchor time.Time
+	// Each point is sent when the wait for the previous one ends, so it is due at anchor+prevTime.
+	var prevTime time.Duration
 	validator := newTrajectoryStreamValidator()
 
 	velLimits, accLimits := streamLimits(x.model, mo, x.conf.streamLimitToleranceRatio())
@@ -741,6 +770,7 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 			}
 			batch = b
 		}
+		received := time.Now()
 
 		for _, p := range batch {
 			if err := validator.validate(p, velLimits, accLimits); err != nil {
@@ -756,6 +786,7 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 			// hardware. `arm.CheckDesiredJointPositions` does a live `JointPositions` read per call, so
 			// it cannot be used per point at this cadence; RDK's unexported `checkDesiredJointPositions`
 			// is the check we want.
+			step := mv.addPoint(p.Positions, p.Time)
 
 			// The validator above guarantees the first point is the t=0 point. Its accelerations are the
 			// only actionable content on it, and the xArm has no interface to command those, so skip it and
@@ -771,13 +802,16 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 				anchor = time.Now()
 			}
 
+			intended := anchor.Add(prevTime)
 			if err := x.sendJointStep(ctx, p.Positions, mo); err != nil {
 				return err
 			}
+			mv.recordSend(sendRecord{step: step, received: received, intended: intended, sent: time.Now()})
 
 			if !utils.SelectContextOrWait(ctx, time.Until(anchor.Add(p.Time))) {
 				return ctx.Err()
 			}
+			prevTime = p.Time
 
 		}
 		// Acknowledge each wire batch. `Response` is empty today, but emitting one per batch exercises
@@ -884,11 +918,13 @@ func (v *trajectoryStreamValidator) validate(p arm.TrajectoryPoint, velLimits, a
 	return nil
 }
 
+// createTrajGenSteps returns the generator's setpoints through positions and the per-joint
+// speed and acceleration limits it was given.
 func (x *xArm) createTrajGenSteps(
 	ctx context.Context,
 	curPos []referenceframe.Input,
 	positions [][]referenceframe.Input,
-) ([][]referenceframe.Input, error) {
+) (steps [][]referenceframe.Input, speed, accel float64, err error) {
 	nWaypoints := len(positions) + 1
 	waypoints := make([]float64, 0, nWaypoints*x.dof)
 	waypoints = append(waypoints, curPos...)
@@ -897,8 +933,8 @@ func (x *xArm) createTrajGenSteps(
 	}
 
 	x.confLock.Lock()
-	speed := x.speed
-	accel := x.acceleration
+	speed = x.speed
+	accel = x.acceleration
 	x.confLock.Unlock()
 
 	velLimits := make([]float64, x.dof)
@@ -947,19 +983,19 @@ func (x *xArm) createTrajGenSteps(
 		),
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 
 	configsTensor, ok := outMap["configurations_rads"]
 	if !ok {
 		// Service returns an empty map when fewer than 2 distinct waypoints
 		// remain after deduplication -- the arm is already at the goal.
-		return nil, nil
+		return nil, 0, 0, nil
 	}
 	configsData := configsTensor.Data().([]float64)
 	nSamples := configsTensor.Shape()[0]
 	x.logger.Debugf("trajectory generator produced %d samples", nSamples)
-	steps := make([][]referenceframe.Input, nSamples)
+	steps = make([][]referenceframe.Input, nSamples)
 	for i := range nSamples {
 		step := make([]referenceframe.Input, x.dof)
 		for j := range x.dof {
@@ -967,7 +1003,7 @@ func (x *xArm) createTrajGenSteps(
 		}
 		steps[i] = step
 	}
-	return steps, nil
+	return steps, speed, accel, nil
 }
 
 func (x *xArm) clampMoveOptions(val, minVal, maxVal float64, name string) float64 {
@@ -1113,20 +1149,27 @@ func (x *xArm) createRawJointSteps(
 	return accelSteps, nil
 }
 
-func (x *xArm) executeInputs(ctx context.Context, rawSteps [][]float64, mo moveOptions) error {
+func (x *xArm) executeInputs(ctx context.Context, rawSteps [][]float64, mo moveOptions, mv *moveRecord) error {
 	if err := x.start(ctx, mo.direct); err != nil {
 		return err
 	}
+	period := time.Duration(1000000./mo.moveHZ) * time.Microsecond
+	var firstSend time.Time
 	// convenience for structuring and sending individual joint steps
 	for stepIdx, step := range rawSteps {
 		loopTimeStart := time.Now()
+		if stepIdx == 0 {
+			firstSend = loopTimeStart
+		}
 
 		if err := x.sendJointStep(ctx, step, mo); err != nil {
 			return err
 		}
+		// Due times count from the first send, so a late step's lateness carries forward as on the arm.
+		mv.recordSend(sendRecord{step: stepIdx, intended: firstSend.Add(time.Duration(stepIdx) * period), sent: time.Now()})
 
 		if mo.waitAtEnd || (stepIdx+1) < len(rawSteps) {
-			sleepTime := (time.Duration(1000000./mo.moveHZ) * time.Microsecond) - time.Since(loopTimeStart)
+			sleepTime := period - time.Since(loopTimeStart)
 			if sleepTime < 0 {
 				x.logger.Warnf("sleepTime is negative (%v) which means we aren't sending joints fast enough", sleepTime)
 			}
