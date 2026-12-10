@@ -516,7 +516,8 @@ func newGripper(ctx context.Context, deps resource.Dependencies, config resource
 	// G1 keeps its historical behaviour: only write Fn303 when the user asked for a
 	// speed, otherwise leave the gripper on its own 1500 default. The G2 runs it
 	// unconditionally for the setupGripper side effect — the gripper has to be
-	// enabled before the first force-control write, and nothing else does that.
+	// enabled before the first force-control write, and nothing else does that. The
+	// Fn303 write is also the speed a G2's position moves (SetPercentOpen) run at.
 	g.speed = defaultGripperSpeedG2
 	if newConf.GripperSpeed != 0 {
 		g.speed = uint16(newConf.GripperSpeed) //nolint:gosec // GripperSpeed is validated to fit uint16
@@ -540,9 +541,10 @@ func (g *myGripper) bus() (*xArm, error) {
 	return rutils.AssertType[*xArm](g.arm)
 }
 
-// submodel is submodelG1 or submodelG2 and selects the grasp protocol: G1 uses
-// the plain Fn700 position move plus a position-stall poll, G2 the force
-// block-write plus the status register.
+// submodel is submodelG1 or submodelG2 and selects the Open/Grab protocol: G1
+// uses the plain Fn700 position move plus a position-stall poll, G2 the force
+// block-write plus the status register. Proportional moves (moveTo) use the
+// Fn700 move on both.
 func (g *myGripper) submodel() string {
 	return g.detected.submodel
 }
@@ -583,8 +585,8 @@ func (g *myGripper) Open(ctx context.Context, extra map[string]any) error {
 }
 
 // SetPercentOpen maps 0.0 onto where Grab closes to and 1.0 onto where Open
-// opens to, and moves there the same way Open and Grab do for this generation.
-// It blocks until the move settles and is superseded by any later move or Stop.
+// opens to, and moves there with a plain position move on both generations (see
+// moveTo). It blocks until the move settles and is superseded by any later move or Stop.
 func (g *myGripper) SetPercentOpen(ctx context.Context, percentOpen float64, extra map[string]any) error {
 	if err := validatePercentOpen(percentOpen); err != nil {
 		return err
@@ -593,12 +595,14 @@ func (g *myGripper) SetPercentOpen(ctx context.Context, percentOpen float64, ext
 	return g.moveTo(ctx, closed+int(math.Round(percentOpen*float64(fullyOpenPosition-closed))))
 }
 
-// moveTo moves the jaws to a raw 0..850 position the way Open and Grab do for this generation.
+// moveTo moves the jaws to a raw 0..850 position with a plain Fn700 position
+// move on both generations, so a streamed caller can retarget mid-move. A G2's
+// Open and Grab use the force block instead, but every force-block write restarts
+// the grasp from a 0->1 enable transition, so a G2 retargeted that way at teleop
+// rates (~20 Hz) barely moves until the stream pauses. The first position move
+// after a force-block move clears the control mode and restores the speed once;
+// see goToPositionOp.
 func (g *myGripper) moveTo(ctx context.Context, goal int) error {
-	if g.submodel() == submodelG2 {
-		_, err := g.moveG2(ctx, goal)
-		return err
-	}
 	_, err := g.goToPosition(ctx, goal)
 	return err
 }
@@ -815,6 +819,9 @@ func (g *myGripper) goToPositionOp(ctx context.Context, goal int) (int, error) {
 		return 0, err
 	}
 	busCtx := context.WithoutCancel(ctx)
+	// Only the first move after a force-block write (G2 Open/Grab, grab_with_torque,
+	// a reconnect) or a failed move pays for setup; setupGripper then clears FnC00
+	// and re-applies the Fn303 speed the block reset. Streamed moves skip it.
 	if !g.positionModeReady.Load() || x.gripperControlMode.Load() {
 		if err := x.setupGripper(busCtx); err != nil {
 			return 0, err
@@ -968,7 +975,12 @@ func (g *myGripper) Stop(ctx context.Context, _ map[string]any) error {
 	return nil
 }
 
-// holdPosition retargets the jaws to where they are now.
+// holdPosition retargets the jaws to where they are now, in the mode the stopped
+// move left the gripper in: a G2 still in force-control mode (after Open, Grab or
+// a reconnect) holds through the force block, so a stopped grasp keeps its force
+// limit; anything else, including a G2 position move, holds with a plain Fn700
+// write, so Stop doesn't switch a G2 into force mode and make the next
+// SetPercentOpen pay for setup again.
 func (g *myGripper) holdPosition(ctx context.Context) error {
 	x, err := g.bus()
 	if err != nil {
@@ -983,7 +995,7 @@ func (g *myGripper) holdPosition(ctx context.Context) error {
 		return err
 	}
 	target := uint32(max(pos, 0)) //nolint:gosec // clamped non-negative.
-	if g.submodel() == submodelG2 {
+	if g.submodel() == submodelG2 && x.gripperControlMode.Load() {
 		return writeForceControlBlock(busCtx, x, g.speed, g.force, target)
 	}
 	if err := x.setupGripper(busCtx); err != nil {

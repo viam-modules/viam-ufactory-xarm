@@ -204,6 +204,13 @@ func (f *fakeGripperBus) targets() []int {
 	return out
 }
 
+// writesFrom returns a copy of every write from index n on.
+func (f *fakeGripperBus) writesFrom(n int) []gripperWrite {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]gripperWrite(nil), f.writes[n:]...)
+}
+
 func (f *fakeGripperBus) writeCount() int {
 	f.mu.Lock()
 	defer f.mu.Unlock()

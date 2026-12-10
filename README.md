@@ -392,7 +392,7 @@ The generation is detected at startup by probing for force control: the module r
 
 On a G2 the module uses the force block-write for `Grab`/`Open` and reads the gripper's own object-detected bit for `IsHoldingSomething`
 
-`SetPercentOpen`, `GetPercentOpen` and `GetProperties` are supported on both generations (`percent_open_supported` is `true`). `0.0` is where `Grab` closes to and `1.0` is where `Open` opens to (raw position 840), and `SetPercentOpen` moves the same way `Open` and `Grab` do for the detected generation. Each move blocks until the jaws settle, and any later move cancels it, so `SetPercentOpen` can be streamed at a fixed rate. `Stop` cancels the move in flight and holds the jaws where they are; the gripper has no stop command, so this commands the current position as the new target. `IsMoving` is `true` while a move is in flight and, on a G2, while the gripper reports motion.
+`SetPercentOpen`, `GetPercentOpen` and `GetProperties` are supported on both generations (`percent_open_supported` is `true`). `0.0` is where `Grab` closes to and `1.0` is where `Open` opens to (raw position 840), and `SetPercentOpen` is a plain position move on both generations, at `gripper_speed`, so a newer target can take over mid-move. On a G2, `Open` and `Grab` still use the force-limited grasp (`gripper_force`), because every force block-write restarts the grasp and a stream of them would barely move the jaws. Each move blocks until the jaws settle, and any later move cancels it, so `SetPercentOpen` can be streamed at a fixed rate. `Stop` cancels the move in flight and holds the jaws where they are; the gripper has no stop command, so this commands the current position as the new target. `IsMoving` is `true` while a move is in flight and, on a G2, while the gripper reports motion.
 
 ```json
 {
@@ -414,7 +414,7 @@ On a G2 the module uses the force block-write for `Grab`/`Open` and reads the gr
 ### DoCommand
 
 > [!NOTE]
-> `get` and `set` are deprecated and will be removed in a future release: use `GetPercentOpen` and `SetPercentOpen`. They keep working, run through the same code as those methods, and log a warning the first time either is used. On a G2, `set` now moves with the force-limited block write that `Open` and `Grab` use (honouring `gripper_force`), rather than a plain position move. Every `get` and `set` response also carries a `deprecated` field with the same notice.
+> `get` and `set` are deprecated and will be removed in a future release: use `GetPercentOpen` and `SetPercentOpen`. They keep working, run through the same code as those methods, and log a warning the first time either is used. Like `SetPercentOpen`, `set` is a plain position move on both generations. Every `get` and `set` response also carries a `deprecated` field with the same notice.
 
 ```go
 // Get current position (0–850)
