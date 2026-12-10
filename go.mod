@@ -16,7 +16,7 @@ require (
 	go.uber.org/multierr v1.11.0
 	go.uber.org/zap v1.28.0
 	go.viam.com/api v0.1.611
-	go.viam.com/rdk v1.18.1-0.20261204164914-94205a14eaea
+	go.viam.com/rdk v1.19.0
 	go.viam.com/test v1.2.5
 	go.viam.com/utils v0.17.0
 	gorgonia.org/tensor v0.9.24
