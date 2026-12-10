@@ -3,13 +3,14 @@ package arm
 import (
 	"context"
 	"fmt"
-	"sync/atomic"
 	"time"
 
 	"github.com/golang/geo/r3"
 	"go.viam.com/rdk/components/arm"
 	"go.viam.com/rdk/components/gripper"
+	rdkgrpc "go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
+	"go.viam.com/rdk/operation"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/spatialmath"
@@ -104,6 +105,7 @@ func newVacuumGripper(ctx context.Context, deps resource.Dependencies, config re
 		model:    config.Model,
 		mf:       mf,
 		useURDFs: newConf.UseURDFs,
+		opMgr:    operation.NewSingleOperationManager(),
 	}
 
 	g.arm, err = arm.FromProvider(deps, newConf.Arm)
@@ -130,8 +132,7 @@ type myVacuumGripper struct {
 
 	arm arm.Arm
 
-	motion    latestWins
-	commanded atomic.Int32
+	opMgr *operation.SingleOperationManager
 
 	detected       detectedGripper
 	connType       connectionType
@@ -141,17 +142,18 @@ type myVacuumGripper struct {
 }
 
 func (g *myVacuumGripper) Grab(ctx context.Context, extra map[string]any) (bool, error) {
-	ctx, end, err := g.motion.begin(ctx)
-	if err != nil {
-		return false, err
-	}
-	defer end()
-	return g.grab(ctx)
-}
+	ctx, done := g.opMgr.New(ctx)
+	defer done()
 
-func (g *myVacuumGripper) grab(ctx context.Context) (bool, error) {
-	if err := g.setSuction(ctx, true); err != nil {
-		return false, err
+	{
+		// Uncancelled so a cancel mid-exchange cannot reset the arm connection.
+		_, err := g.arm.DoCommand(context.WithoutCancel(ctx), map[string]any{
+			grabVacuumKey:     true,
+			connectionTypeKey: string(g.connType),
+		})
+		if err != nil {
+			return false, err
+		}
 	}
 
 	// Vacuum takes time to build, so wait for the seal.
@@ -160,9 +162,8 @@ func (g *myVacuumGripper) grab(ctx context.Context) (bool, error) {
 		timeout = time.Duration(g.conf.VacuumSealTimeoutMS) * time.Millisecond
 	}
 	deadline := time.Now().Add(timeout)
-	busCtx := context.WithoutCancel(ctx)
 	for {
-		status, err := g.IsHoldingSomething(busCtx, nil)
+		status, err := g.IsHoldingSomething(context.WithoutCancel(ctx), nil)
 		if err != nil {
 			return false, err
 		}
@@ -178,31 +179,19 @@ func (g *myVacuumGripper) grab(ctx context.Context) (bool, error) {
 const defaultVacuumSealTimeout = 100 * time.Millisecond
 
 func (g *myVacuumGripper) Open(ctx context.Context, extra map[string]any) error {
-	ctx, end, err := g.motion.begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer end()
-	return g.setSuction(ctx, false)
-}
+	ctx, done := g.opMgr.New(ctx)
+	defer done()
 
-func (g *myVacuumGripper) setSuction(ctx context.Context, on bool) error {
-	if err := ctx.Err(); err != nil {
-		return err
+	{
+		// Uncancelled so a cancel mid-exchange cannot reset the arm connection.
+		_, err := g.arm.DoCommand(context.WithoutCancel(ctx), map[string]any{
+			openVacuumKey:     true,
+			connectionTypeKey: string(g.connType),
+		})
+		if err != nil {
+			return err
+		}
 	}
-	key, state := openVacuumKey, commandedOpen
-	if on {
-		key, state = grabVacuumKey, commandedClosed
-	}
-	g.commanded.Store(commandedUnknown)
-	// Uncancelled so a supersede mid-exchange cannot reset the arm connection.
-	if _, err := g.arm.DoCommand(context.WithoutCancel(ctx), map[string]any{
-		key:               true,
-		connectionTypeKey: string(g.connType),
-	}); err != nil {
-		return err
-	}
-	g.commanded.Store(state)
 	return nil
 }
 
@@ -236,43 +225,27 @@ func (g *myVacuumGripper) DoCommand(ctx context.Context, cmd map[string]any) (ma
 }
 
 func (g *myVacuumGripper) IsMoving(context.Context) (bool, error) {
-	return g.motion.moving.Load() > 0, nil
+	return g.opMgr.OpRunning(), nil
 }
 
-// SetPercentOpen drives the vacuum, which is binary (on or off): below 0.5 it
-// does exactly what Grab does, including the seal wait, and from 0.5 up exactly
-// what Open does.
-func (g *myVacuumGripper) SetPercentOpen(ctx context.Context, percentOpen float64, extra map[string]any) error {
-	if err := validatePercentOpen(percentOpen); err != nil {
-		return err
-	}
-	ctx, end, err := g.motion.begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer end()
-	if percentOpen < 0.5 {
-		_, err := g.grab(ctx)
-		return err
-	}
-	return g.setSuction(ctx, false)
+// SetPercentOpen is unsupported on the binary vacuum: viam-server falls back to Grab below 0.5 and Open at 0.5 and above.
+func (g *myVacuumGripper) SetPercentOpen(context.Context, float64, map[string]any) error {
+	return rdkgrpc.UnimplementedError
 }
 
-// PercentOpen returns the last commanded state, 0.0 for suction on and 1.0 for
-// off, not a measurement. It is an error before the first command.
+// PercentOpen is unsupported: the vacuum has no opening to report.
 func (g *myVacuumGripper) PercentOpen(context.Context, map[string]any) (float64, error) {
-	return commandedPercentOpen(g.commanded.Load())
+	return 0, rdkgrpc.UnimplementedError
 }
 
-// Properties reports that the vacuum gripper supports percent-open control.
+// Properties reports that the vacuum gripper does not support percent-open control.
 func (g *myVacuumGripper) Properties(context.Context, map[string]any) (gripper.Properties, error) {
-	return gripper.Properties{PercentOpenSupported: true}, nil
+	return gripper.Properties{PercentOpenSupported: false}, nil
 }
 
 // Stop cancels any call in flight and leaves the vacuum as it is, so a held part is not dropped.
 func (g *myVacuumGripper) Stop(ctx context.Context, _ map[string]any) error {
-	_, release := g.motion.stop(ctx)
-	release()
+	g.opMgr.CancelRunning(ctx)
 	return nil
 }
 

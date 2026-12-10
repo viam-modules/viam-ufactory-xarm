@@ -447,7 +447,7 @@ gripperComponent.DoCommand(context.Background(), map[string]interface{}{
 
 Two-finger gripper for the Lite 6.
 
-The gripper is binary: two digital outputs drive it fully open or closed, with no position control. `SetPercentOpen` below `0.5` does exactly what `Grab` does, and from `0.5` up exactly what `Open` does. `GetPercentOpen` returns the last commanded state (`0.0` closed, `1.0` open), not a measurement, since the gripper reports no jaw position; it returns an error before the first command and after `Stop`. A new `SetPercentOpen`, `Open` or `Grab` cancels the call in flight. `Stop` cancels it and drives both outputs low.
+The gripper is binary: two digital outputs drive it fully open or closed, with no position control. It reports `percent_open_supported` as `false` and `GetPercentOpen` is unimplemented; viam-server runs `SetPercentOpen` as `Grab` below `0.5` and as `Open` from `0.5` up. `Stop` cancels the call in flight and drives both outputs low.
 
 ```json
 {
@@ -482,7 +482,7 @@ resp, _ := gripperLiteComponent.DoCommand(ctx, map[string]interface{}{"gripper_l
 
 For use with the standard xArm vacuum gripper. Both wiring interfaces are supported: the older **plug-in** connection (arm drives TGPIO outputs 0/1) and the newer **contact** connection (TGPIO outputs 3/4). The interface is auto-detected from the arm model — xArm850 and xArm ≥1305 default to `contact`, other arms default to `plugin` — and can be overridden with `connection_type`.
 
-The vacuum is binary (on or off), with no strength control. `SetPercentOpen` below `0.5` does exactly what `Grab` does, turning suction on and waiting for the seal, and from `0.5` up exactly what `Open` does, turning suction off. `GetPercentOpen` returns the last commanded state (`0.0` suction on, `1.0` off), not a measurement; it returns an error before the first command. A new `SetPercentOpen`, `Open` or `Grab` cancels the call in flight. `Stop` cancels it and leaves the suction as it is, so a held part is not dropped.
+The vacuum is binary (on or off), with no strength control. It reports `percent_open_supported` as `false` and `GetPercentOpen` is unimplemented; viam-server runs `SetPercentOpen` as `Grab` (suction on) below `0.5` and as `Open` (suction off) from `0.5` up. `Stop` cancels the call in flight and leaves the suction as it is, so a held part is not dropped.
 
 ```json
 {
