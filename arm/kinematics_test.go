@@ -29,7 +29,7 @@ func TestMakeGeometryModelSurvivesGetKinematics(t *testing.T) {
 	test.That(t, mf.ModelConfig().OriginalFile.Extension, test.ShouldEqual, "json")
 
 	resp := referenceframe.KinematicModelToProtobuf(mf)
-	test.That(t, resp.GetKinematicsData(), test.ShouldNotBeEmpty)
+	test.That(t, resp.GetKinematicsData(), test.ShouldNotBeEmpty) //nolint:staticcheck // this test covers the file-bytes path.
 
 	rebuilt, err := referenceframe.KinematicModelFromProtobuf(ModelNameGripper, resp)
 	test.That(t, err, test.ShouldBeNil)

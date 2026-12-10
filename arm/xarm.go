@@ -478,7 +478,7 @@ func MakeModelFrame(
 	if !useURDFs {
 		// Passing no entries is still worth doing, since the call re-marshals the document either
 		// way, and that is what carries the locks out.
-		cfg, err = referenceframe.SetJointLimits(cfg, limits)
+		cfg, err = referenceframe.SetJointLimits(cfg, limits) //nolint:staticcheck // migrating to NarrowJointLimits is a separate change.
 		if err != nil {
 			return nil, err
 		}
