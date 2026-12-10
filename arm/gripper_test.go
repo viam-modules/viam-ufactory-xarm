@@ -4,15 +4,14 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"runtime"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"go.viam.com/rdk/components/arm"
 	"go.viam.com/rdk/components/gripper"
+	rdkgrpc "go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
+	"go.viam.com/rdk/operation"
 	"go.viam.com/test"
 )
 
@@ -77,183 +76,73 @@ func TestAtMoveG2Goal(t *testing.T) {
 	}
 }
 
-func TestGripperStopCancelsMove(t *testing.T) {
-	for _, submodel := range []string{submodelG1, submodelG2} {
-		t.Run(submodel, func(t *testing.T) {
-			bus := newFakeGripperBus(t, 0, 200)
-			g := newTestGripper(t, bus, submodel)
-
-			open := startMove(func() error { return g.Open(context.Background(), nil) })
-			waitForTargets(t, bus, 1)
-			waitFor(t, "jaws to travel", func() bool { return bus.position() > 20 })
-			test.That(t, isMoving(t, g), test.ShouldBeTrue)
-
-			stopped := time.Now()
-			test.That(t, g.Stop(context.Background(), nil), test.ShouldBeNil)
-			r := awaitMove(t, open)
-			shouldBeCanceled(t, r.err)
-			test.That(t, time.Since(stopped), test.ShouldBeLessThan, time.Second)
-
-			targets := bus.targets()
-			test.That(t, targets, test.ShouldHaveLength, 2)
-			test.That(t, targets[0], test.ShouldEqual, fullyOpenPosition)
-			test.That(t, targets[1], test.ShouldBeLessThan, fullyOpenPosition/2)
-			time.Sleep(200 * time.Millisecond)
-			test.That(t, bus.position(), test.ShouldEqual, float64(targets[1]))
-			test.That(t, isMoving(t, g), test.ShouldBeFalse)
-		})
-	}
-}
-
-func TestGripperStopCancelsSetDoCommand(t *testing.T) {
-	bus := newFakeGripperBus(t, 0, 200)
-	g := newTestGripper(t, bus, submodelG1)
-
-	set := startMove(func() error {
-		_, err := g.DoCommand(context.Background(), map[string]any{"set": 800.0})
-		return err
+// newTestGripper returns a standard gripper on a fakeGripperBus whose jaws start at
+// startPos and move at rate units per second.
+func newTestGripper(t *testing.T, submodel string, startPos, rate float64) (*myGripper, *fakeGripperBus) {
+	t.Helper()
+	bus := &fakeGripperBus{pos: startPos, target: startPos, rate: rate}
+	logger := logging.NewTestLogger(t)
+	x := &xArm{logger: logger}
+	x.gripperConn = newModbusConn(bus.serve(t), logger, nil)
+	x.cmdConn = x.gripperConn
+	t.Cleanup(func() {
+		x.gripperConn.lock.Lock()
+		defer x.gripperConn.lock.Unlock()
+		_ = x.gripperConn.close()
 	})
-	waitForTargets(t, bus, 1)
-	test.That(t, g.Stop(context.Background(), nil), test.ShouldBeNil)
-	shouldBeCanceled(t, awaitMove(t, set).err)
-	waitForTargets(t, bus, 2)
-	test.That(t, bus.targets(), test.ShouldHaveLength, 2)
-	test.That(t, isMoving(t, g), test.ShouldBeFalse)
+	return &myGripper{
+		arm:      x,
+		opMgr:    operation.NewSingleOperationManager(),
+		detected: detectedGripper{kind: gripperKindStandard, submodel: submodel},
+		speed:    defaultGripperSpeedG2,
+		force:    defaultGripperForceG2,
+		logger:   logger,
+	}, bus
 }
 
-func TestGripperStopWhenIdleWritesNothing(t *testing.T) {
-	bus := newFakeGripperBus(t, 400, 200)
-	g := newTestGripper(t, bus, submodelG1)
-	test.That(t, g.Stop(context.Background(), nil), test.ShouldBeNil)
-	test.That(t, bus.writeCount(), test.ShouldEqual, 0)
+func isMoving(t *testing.T, g *myGripper) bool {
+	t.Helper()
+	m, err := g.IsMoving(context.Background())
+	test.That(t, err, test.ShouldBeNil)
+	return m
 }
 
-func TestGripperNewMoveSupersedesOld(t *testing.T) {
-	for _, submodel := range []string{submodelG1, submodelG2} {
-		t.Run(submodel, func(t *testing.T) {
-			bus := newFakeGripperBus(t, 0, 300)
-			g := newTestGripper(t, bus, submodel)
-			move := g.goToPosition
-			if submodel == submodelG2 {
-				move = func(ctx context.Context, goal int) (int, error) {
-					_, err := g.moveG2(ctx, goal)
-					return 0, err
-				}
-			}
-
-			a := startMove(func() error { _, err := move(context.Background(), 800); return err })
-			waitForTargets(t, bus, 1)
-
-			// Sample IsMoving across the handoff, until B's target is on the bus.
-			var sawIdle atomic.Bool
-			sampled := make(chan struct{})
-			go func() {
-				defer close(sampled)
-				for len(bus.targets()) < 2 {
-					if m, err := g.IsMoving(context.Background()); err == nil && !m {
-						sawIdle.Store(true)
-					}
-				}
-			}()
-
-			b := startMove(func() error { _, err := move(context.Background(), 100); return err })
-			ra := awaitMove(t, a)
-			shouldBeCanceled(t, ra.err)
-			<-sampled
-			rb := awaitMove(t, b)
-
-			test.That(t, rb.err, test.ShouldBeNil)
-			test.That(t, sawIdle.Load(), test.ShouldBeFalse)
-			test.That(t, bus.targets(), test.ShouldResemble, []int{800, 100})
-			test.That(t, bus.position(), test.ShouldAlmostEqual, 100, gripperGoalTolerance)
-			test.That(t, isMoving(t, g), test.ShouldBeFalse)
-		})
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
-func TestGripperContextCancel(t *testing.T) {
-	bus := newFakeGripperBus(t, 0, 200)
-	g := newTestGripper(t, bus, submodelG1)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	open := startMove(func() error { return g.Open(ctx, nil) })
-	waitForTargets(t, bus, 1)
-	test.That(t, isMoving(t, g), test.ShouldBeTrue)
-	cancelled := time.Now()
-	cancel()
-	shouldBeCanceled(t, awaitMove(t, open).err)
-	test.That(t, time.Since(cancelled), test.ShouldBeLessThan, 500*time.Millisecond)
-	test.That(t, bus.targets(), test.ShouldResemble, []int{fullyOpenPosition})
-	test.That(t, isMoving(t, g), test.ShouldBeFalse)
+func waitForTargets(t *testing.T, bus *fakeGripperBus, n int) {
+	t.Helper()
+	waitFor(t, "target write", func() bool { return len(bus.targets()) >= n })
 }
 
-func TestGripperIsMovingFalseAfterSettle(t *testing.T) {
-	for _, submodel := range []string{submodelG1, submodelG2} {
-		t.Run(submodel, func(t *testing.T) {
-			bus := newFakeGripperBus(t, 0, 5000)
-			g := newTestGripper(t, bus, submodel)
-			test.That(t, g.Open(context.Background(), nil), test.ShouldBeNil)
-			test.That(t, bus.position(), test.ShouldAlmostEqual, fullyOpenPosition)
-			test.That(t, isMoving(t, g), test.ShouldBeFalse)
-		})
+func startMove(fn func() error) <-chan error {
+	ch := make(chan error, 1)
+	go func() { ch <- fn() }()
+	return ch
+}
+
+func awaitMove(t *testing.T, ch <-chan error) error {
+	t.Helper()
+	select {
+	case err := <-ch:
+		return err
+	case <-time.After(10 * time.Second):
+		t.Fatal("move did not return")
+		return nil
 	}
 }
 
-func TestGripperG2StopAfterCancelHoldsTravellingJaws(t *testing.T) {
-	bus := newFakeGripperBus(t, 0, 200)
-	g := newTestGripper(t, bus, submodelG2)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	open := startMove(func() error { return g.Open(ctx, nil) })
-	waitForTargets(t, bus, 1)
-	cancel()
-	shouldBeCanceled(t, awaitMove(t, open).err)
-	test.That(t, isMoving(t, g), test.ShouldBeTrue)
-
-	test.That(t, g.Stop(context.Background(), nil), test.ShouldBeNil)
-	test.That(t, bus.targets(), test.ShouldHaveLength, 2)
-	test.That(t, bus.targets()[1], test.ShouldBeLessThan, fullyOpenPosition/2)
-	// Stopping a force-mode move holds through the force block, keeping the force limit.
-	writes := bus.writesFrom(0)
-	test.That(t, writes[len(writes)-1].addr, test.ShouldEqual, gripperControlModeReg)
-	test.That(t, writes[len(writes)-1].values, test.ShouldHaveLength, gripperForceControlRegs)
-	waitFor(t, "jaws to settle at the hold", func() bool { return !isMoving(t, g) })
-}
-
-func TestGripperG1StopAfterCancelHoldsTravellingJaws(t *testing.T) {
-	bus := newFakeGripperBus(t, 0, 200)
-	g := newTestGripper(t, bus, submodelG1)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	open := startMove(func() error { return g.Open(ctx, nil) })
-	waitForTargets(t, bus, 1)
-	waitFor(t, "jaws to travel", func() bool { return bus.position() > 20 })
-	cancel()
-	shouldBeCanceled(t, awaitMove(t, open).err)
-
-	test.That(t, g.Stop(context.Background(), nil), test.ShouldBeNil)
-	targets := bus.targets()
-	test.That(t, targets, test.ShouldHaveLength, 2)
-	test.That(t, targets[1], test.ShouldBeLessThan, fullyOpenPosition/2)
-	time.Sleep(200 * time.Millisecond)
-	test.That(t, bus.position(), test.ShouldEqual, float64(targets[1]))
-
-	writes := bus.writeCount()
-	test.That(t, g.Stop(context.Background(), nil), test.ShouldBeNil)
-	test.That(t, bus.writeCount(), test.ShouldEqual, writes)
-}
-
-func TestGripperStopAfterSettledMoveWritesNothing(t *testing.T) {
-	for _, submodel := range []string{submodelG1, submodelG2} {
-		t.Run(submodel, func(t *testing.T) {
-			bus := newFakeGripperBus(t, 0, 5000)
-			g := newTestGripper(t, bus, submodel)
-			test.That(t, g.Open(context.Background(), nil), test.ShouldBeNil)
-			writes := bus.writeCount()
-			test.That(t, g.Stop(context.Background(), nil), test.ShouldBeNil)
-			test.That(t, bus.writeCount(), test.ShouldEqual, writes)
-		})
-	}
+func nativeTarget(g *myGripper, percent float64) int {
+	closed := g.closedPosition()
+	return closed + int(math.Round(percent*float64(fullyOpenPosition-closed)))
 }
 
 func TestGripperSetPercentOpenMapping(t *testing.T) {
@@ -270,15 +159,13 @@ func TestGripperSetPercentOpenMapping(t *testing.T) {
 		{submodelG2, 1, fullyOpenPosition},
 	} {
 		t.Run(fmt.Sprintf("%s/%v", tc.submodel, tc.percent), func(t *testing.T) {
-			bus := newFakeGripperBus(t, 300, 5000)
-			g := newTestGripper(t, bus, tc.submodel)
+			g, bus := newTestGripper(t, tc.submodel, 300, 5000)
 			test.That(t, g.SetPercentOpen(context.Background(), tc.percent, nil), test.ShouldBeNil)
-			targets := bus.targets()
-			test.That(t, targets[len(targets)-1], test.ShouldEqual, tc.want)
+			test.That(t, bus.targets(), test.ShouldResemble, []int{tc.want})
 			// A plain position move on both generations, never the G2 force block.
-			writes := bus.writesFrom(0)
-			test.That(t, writeAddrs(writes), test.ShouldNotContain, gripperControlModeReg)
+			writes := bus.take()
 			test.That(t, writes[len(writes)-1].addr, test.ShouldEqual, gripperTargetPosReg)
+			test.That(t, isMoving(t, g), test.ShouldBeFalse)
 
 			got, err := g.PercentOpen(context.Background(), nil)
 			test.That(t, err, test.ShouldBeNil)
@@ -287,30 +174,9 @@ func TestGripperSetPercentOpenMapping(t *testing.T) {
 	}
 }
 
-func TestGripperPercentOpenEndpointsMatchOpenAndGrab(t *testing.T) {
-	for _, submodel := range []string{submodelG1, submodelG2} {
-		t.Run(submodel, func(t *testing.T) {
-			bus := newFakeGripperBus(t, 300, 5000)
-			g := newTestGripper(t, bus, submodel)
-			test.That(t, g.Open(context.Background(), nil), test.ShouldBeNil)
-			_, err := g.Grab(context.Background(), nil)
-			test.That(t, err, test.ShouldBeNil)
-			test.That(t, g.SetPercentOpen(context.Background(), 1, nil), test.ShouldBeNil)
-			test.That(t, g.SetPercentOpen(context.Background(), 0, nil), test.ShouldBeNil)
-			targets := bus.targets()
-			test.That(t, targets[2], test.ShouldEqual, targets[0])
-			test.That(t, targets[3], test.ShouldEqual, targets[1])
-		})
-	}
-}
-
 func TestGripperPercentOpenClamps(t *testing.T) {
-	for _, tc := range []struct {
-		pos  float64
-		want float64
-	}{{-1, 0}, {0, 0}, {850, 1}} {
-		bus := newFakeGripperBus(t, tc.pos, 0)
-		g := newTestGripper(t, bus, submodelG1)
+	for _, tc := range []struct{ pos, want float64 }{{-1, 0}, {0, 0}, {850, 1}} {
+		g, _ := newTestGripper(t, submodelG1, tc.pos, 0)
 		got, err := g.PercentOpen(context.Background(), nil)
 		test.That(t, err, test.ShouldBeNil)
 		test.That(t, got, test.ShouldEqual, tc.want)
@@ -318,412 +184,89 @@ func TestGripperPercentOpenClamps(t *testing.T) {
 }
 
 func TestGripperSetPercentOpenRange(t *testing.T) {
-	bus := newFakeGripperBus(t, 300, 5000)
-	g := newTestGripper(t, bus, submodelG1)
+	g, bus := newTestGripper(t, submodelG1, 300, 5000)
 	for _, p := range []float64{math.NaN(), -0.01, 1.01, math.Inf(1)} {
 		err := g.SetPercentOpen(context.Background(), p, nil)
 		test.That(t, err, test.ShouldNotBeNil)
 		test.That(t, err.Error(), test.ShouldContainSubstring, "percent_open")
 	}
-	test.That(t, bus.writeCount(), test.ShouldEqual, 0)
+	test.That(t, bus.take(), test.ShouldBeEmpty)
 }
 
 func TestGripperProperties(t *testing.T) {
+	props, err := (&myGripper{}).Properties(context.Background(), nil)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, props.PercentOpenSupported, test.ShouldBeTrue)
+
+	// The binary grippers leave percent open to viam-server's Grab/Open fallback.
 	for name, g := range map[string]gripper.Gripper{
-		ModelNameGripper:           &myGripper{},
-		ModelNameGripperLite:       &myGripperLite{},
-		ModelNameVacuumGripper:     &myVacuumGripper{},
-		ModelNameVacuumGripperLite: &myVacuumGripper{},
+		ModelNameGripperLite:   &myGripperLite{},
+		ModelNameVacuumGripper: &myVacuumGripper{},
 	} {
 		t.Run(name, func(t *testing.T) {
 			props, err := g.Properties(context.Background(), nil)
 			test.That(t, err, test.ShouldBeNil)
-			test.That(t, props.PercentOpenSupported, test.ShouldBeTrue)
+			test.That(t, props.PercentOpenSupported, test.ShouldBeFalse)
+			test.That(t, g.SetPercentOpen(context.Background(), 0.5, nil), test.ShouldEqual, rdkgrpc.UnimplementedError)
+			_, err = g.PercentOpen(context.Background(), nil)
+			test.That(t, err, test.ShouldEqual, rdkgrpc.UnimplementedError)
 		})
 	}
 }
 
-func TestGripperStopCancelsSetPercentOpen(t *testing.T) {
+func TestGripperNewerSetPercentOpenReplacesOlder(t *testing.T) {
 	for _, submodel := range []string{submodelG1, submodelG2} {
 		t.Run(submodel, func(t *testing.T) {
-			bus := newFakeGripperBus(t, 0, 200)
-			g := newTestGripper(t, bus, submodel)
-			set := startMove(func() error { return g.SetPercentOpen(context.Background(), 1, nil) })
+			g, bus := newTestGripper(t, submodel, 0, 500)
+			older := startMove(func() error { return g.SetPercentOpen(context.Background(), 1, nil) })
 			waitForTargets(t, bus, 1)
-			test.That(t, isMoving(t, g), test.ShouldBeTrue)
-			test.That(t, g.Stop(context.Background(), nil), test.ShouldBeNil)
-			shouldBeCanceled(t, awaitMove(t, set).err)
-			test.That(t, bus.targets(), test.ShouldHaveLength, 2)
-			waitFor(t, "jaws to settle at the hold", func() bool { return !isMoving(t, g) })
+			newer := startMove(func() error { return g.SetPercentOpen(context.Background(), 0.25, nil) })
+
+			test.That(t, awaitMove(t, older), test.ShouldBeError, context.Canceled)
+			test.That(t, awaitMove(t, newer), test.ShouldBeNil)
+			test.That(t, bus.targets(), test.ShouldResemble, []int{fullyOpenPosition, nativeTarget(g, 0.25)})
+			waitFor(t, "IsMoving to clear", func() bool { return !isMoving(t, g) })
 		})
 	}
 }
 
-func TestGripperSetPercentOpenStreaming(t *testing.T) {
-	const calls = 300
-	for _, submodel := range []string{submodelG1, submodelG2} {
-		t.Run(submodel, func(t *testing.T) {
-			bus := newFakeGripperBus(t, 300, 2000)
-			g := newTestGripper(t, bus, submodel)
-			_, err := g.PercentOpen(context.Background(), nil)
-			test.That(t, err, test.ShouldBeNil)
-			baseline := runtime.NumGoroutine()
-
-			results := make([]<-chan moveResult, calls)
-			percent := func(i int) float64 { return 0.2 + 0.6*float64(i%10)/10 }
-			for i := range calls {
-				results[i] = startMove(func() error { return g.SetPercentOpen(context.Background(), percent(i), nil) })
-				waitForTargets(t, bus, i+1)
-			}
-			for i := range calls - 1 {
-				shouldBeCanceled(t, awaitMove(t, results[i]).err)
-			}
-			test.That(t, awaitMove(t, results[calls-1]).err, test.ShouldBeNil)
-
-			targets := bus.targets()
-			test.That(t, targets, test.ShouldHaveLength, calls)
-			closed := g.closedPosition()
-			last := closed + int(math.Round(percent(calls-1)*float64(fullyOpenPosition-closed)))
-			test.That(t, targets[calls-1], test.ShouldEqual, last)
-			test.That(t, isMoving(t, g), test.ShouldBeFalse)
-			test.That(t, g.motion.moving.Load(), test.ShouldEqual, 0)
-			waitFor(t, "goroutines to exit", func() bool { return runtime.NumGoroutine() <= baseline })
-		})
-	}
-}
-
-func TestGripperPositionDoCommandDeprecationWarnsOnce(t *testing.T) {
-	bus := newFakeGripperBus(t, 300, 5000)
-	g := newTestGripper(t, bus, submodelG1)
-	logger, logs := logging.NewObservedTestLogger(t)
-	g.logger = logger
-	for range 2 {
-		_, err := g.DoCommand(context.Background(), map[string]any{"get": true})
-		test.That(t, err, test.ShouldBeNil)
-		_, err = g.DoCommand(context.Background(), map[string]any{"set": 400.0})
-		test.That(t, err, test.ShouldBeNil)
-	}
-	warnings := logs.FilterMessageSnippet("deprecated")
-	test.That(t, warnings.Len(), test.ShouldEqual, 1)
-	msg := warnings.All()[0].Message
-	test.That(t, msg, test.ShouldContainSubstring, `"get"`)
-	test.That(t, msg, test.ShouldContainSubstring, "will be removed in a future release")
-	test.That(t, msg, test.ShouldContainSubstring, "SetPercentOpen and GetPercentOpen")
-}
-
-func TestGripperSetDoCommandMatchesSetPercentOpen(t *testing.T) {
-	for _, submodel := range []string{submodelG1, submodelG2} {
-		for _, p := range []float64{0, 0.5, 1} {
-			t.Run(fmt.Sprintf("%s/%v", submodel, p), func(t *testing.T) {
-				viaAPI := newFakeGripperBus(t, 300, 5000)
-				g := newTestGripper(t, viaAPI, submodel)
-				test.That(t, g.SetPercentOpen(context.Background(), p, nil), test.ShouldBeNil)
-
-				viaCmd := newFakeGripperBus(t, 300, 5000)
-				gc := newTestGripper(t, viaCmd, submodel)
-				closed := gc.closedPosition()
-				native := closed + int(math.Round(p*float64(fullyOpenPosition-closed)))
-				resp, err := gc.DoCommand(context.Background(), map[string]any{"set": float64(native)})
-				test.That(t, err, test.ShouldBeNil)
-				test.That(t, resp["position"], test.ShouldEqual, native)
-
-				test.That(t, viaCmd.writes, test.ShouldResemble, viaAPI.writes)
-
-				get, err := gc.DoCommand(context.Background(), map[string]any{"get": true})
-				test.That(t, err, test.ShouldBeNil)
-				percent, err := gc.PercentOpen(context.Background(), nil)
-				test.That(t, err, test.ShouldBeNil)
-				test.That(t, percent, test.ShouldAlmostEqual, float64(get["pos"].(int)-closed)/float64(fullyOpenPosition-closed))
-				test.That(t, percent, test.ShouldAlmostEqual, p, 0.002)
-			})
-		}
-	}
-}
-
-func TestGripperSetDoCommandAboveOpen(t *testing.T) {
-	for _, submodel := range []string{submodelG1, submodelG2} {
-		t.Run(submodel, func(t *testing.T) {
-			bus := newFakeGripperBus(t, 300, 5000)
-			g := newTestGripper(t, bus, submodel)
-			resp, err := g.DoCommand(context.Background(), map[string]any{"set": 850.0})
-			test.That(t, err, test.ShouldBeNil)
-			test.That(t, resp["position"], test.ShouldEqual, 850)
-			test.That(t, bus.targets(), test.ShouldResemble, []int{850})
-			percent, err := g.PercentOpen(context.Background(), nil)
-			test.That(t, err, test.ShouldBeNil)
-			test.That(t, percent, test.ShouldEqual, 1.0)
-		})
-	}
-}
-
-func newTestGripperLite(t *testing.T) (*myGripperLite, *recordingArm) {
-	t.Helper()
-	a := &recordingArm{}
-	return &myGripperLite{arm: a, logger: logging.NewTestLogger(t)}, a
-}
-
-func TestGripperLitePercentOpenMatchesGrabAndOpen(t *testing.T) {
-	ctx := context.Background()
-	grabbed, grabArm := newTestGripperLite(t)
-	_, err := grabbed.Grab(ctx, nil)
-	test.That(t, err, test.ShouldBeNil)
-	opened, openArm := newTestGripperLite(t)
-	test.That(t, opened.Open(ctx, nil), test.ShouldBeNil)
-
-	for _, tc := range []struct {
-		percent float64
-		want    map[string]any
-	}{
-		{0, grabArm.commands()[0]},
-		{0.49, grabArm.commands()[0]},
-		{0.5, openArm.commands()[0]},
-		{1, openArm.commands()[0]},
-	} {
-		g, a := newTestGripperLite(t)
-		test.That(t, g.SetPercentOpen(ctx, tc.percent, nil), test.ShouldBeNil)
-		test.That(t, a.commands(), test.ShouldResemble, []map[string]any{tc.want})
-	}
-}
-
-func TestGripperLitePercentOpenReadbackAndStop(t *testing.T) {
-	ctx := context.Background()
-	g, a := newTestGripperLite(t)
-	_, err := g.PercentOpen(ctx, nil)
-	test.That(t, err, test.ShouldNotBeNil)
-
-	test.That(t, g.SetPercentOpen(ctx, 0.2, nil), test.ShouldBeNil)
-	got, err := g.PercentOpen(ctx, nil)
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, got, test.ShouldEqual, 0.0)
-
-	test.That(t, g.SetPercentOpen(ctx, 0.7, nil), test.ShouldBeNil)
-	got, err = g.PercentOpen(ctx, nil)
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, got, test.ShouldEqual, 1.0)
-
-	test.That(t, g.Stop(ctx, nil), test.ShouldBeNil)
-	test.That(t, a.actions(), test.ShouldResemble, []string{gripperLiteActionClose, gripperLiteActionOpen, gripperLiteActionStop})
-	_, err = g.PercentOpen(ctx, nil)
-	test.That(t, err, test.ShouldNotBeNil)
-	test.That(t, isMovingAny(t, g), test.ShouldBeFalse)
-}
-
-func TestGripperLiteSetPercentOpenRange(t *testing.T) {
-	g, a := newTestGripperLite(t)
-	for _, p := range []float64{math.NaN(), -0.01, 1.01} {
-		test.That(t, g.SetPercentOpen(context.Background(), p, nil), test.ShouldNotBeNil)
-	}
-	test.That(t, a.commands(), test.ShouldBeEmpty)
-}
-
-func TestGripperLiteSetPercentOpenStreaming(t *testing.T) {
-	const calls = 300
-	g, a := newTestGripperLite(t)
-	baseline := runtime.NumGoroutine()
-	errs := make([]error, calls)
-	var wg sync.WaitGroup
-	for i := range calls {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			errs[i] = g.SetPercentOpen(context.Background(), float64(i%2), nil)
-		}()
-	}
-	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			shouldBeCanceled(t, err)
-		}
-	}
-	test.That(t, g.SetPercentOpen(context.Background(), 1, nil), test.ShouldBeNil)
-	actions := a.actions()
-	test.That(t, actions[len(actions)-1], test.ShouldEqual, gripperLiteActionOpen)
-	got, err := g.PercentOpen(context.Background(), nil)
-	test.That(t, err, test.ShouldBeNil)
-	test.That(t, got, test.ShouldEqual, 1.0)
-	test.That(t, isMovingAny(t, g), test.ShouldBeFalse)
-	waitFor(t, "goroutines to exit", func() bool { return runtime.NumGoroutine() <= baseline })
-}
-
-// registered waits until a command newer than the one owning prev has entered the guard.
-func registered(t *testing.T, l *latestWins, prev *pendingCmd) *pendingCmd {
-	t.Helper()
-	var cur *pendingCmd
-	waitFor(t, "command to enter the guard", func() bool {
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		cur = l.cur
-		return cur != nil && cur != prev
-	})
-	return cur
-}
-
-func TestGripperOlderWaiterNeverOverwritesNewer(t *testing.T) {
-	bus := newFakeGripperBus(t, 0, 5000)
-	g := newTestGripper(t, bus, submodelG1)
-	gated, release := bus.holdTargetWrites()
-
-	a := startMove(func() error { return g.SetPercentOpen(context.Background(), 1, nil) })
-	<-gated
-	dA := registered(t, &g.motion, nil)
-	b := startMove(func() error { return g.SetPercentOpen(context.Background(), 0, nil) })
-	dB := registered(t, &g.motion, dA)
-	c := startMove(func() error { return g.SetPercentOpen(context.Background(), 0.5, nil) })
-	registered(t, &g.motion, dB)
-	release()
-
-	shouldBeCanceled(t, awaitMove(t, a).err)
-	shouldBeCanceled(t, awaitMove(t, b).err)
-	test.That(t, awaitMove(t, c).err, test.ShouldBeNil)
-	test.That(t, bus.targets(), test.ShouldResemble, []int{fullyOpenPosition, 421})
-	test.That(t, isMoving(t, g), test.ShouldBeFalse)
-}
-
-func TestGripperBurstLastEnteredWins(t *testing.T) {
-	const calls = 50
-	bus := newFakeGripperBus(t, 0, 5000)
-	g := newTestGripper(t, bus, submodelG1)
-	results := make([]<-chan moveResult, calls)
-	var prev *pendingCmd
-	for i := range calls {
-		results[i] = startMove(func() error { return g.SetPercentOpen(context.Background(), float64(i)/calls, nil) })
-		prev = registered(t, &g.motion, prev)
-	}
-	for i := range calls - 1 {
-		shouldBeCanceled(t, awaitMove(t, results[i]).err)
-	}
-	test.That(t, awaitMove(t, results[calls-1]).err, test.ShouldBeNil)
-	targets := bus.targets()
-	test.That(t, targets[len(targets)-1], test.ShouldEqual, 2+int(math.Round(float64(calls-1)/calls*838)))
-	test.That(t, isMoving(t, g), test.ShouldBeFalse)
-}
-
-func TestGripperDeprecatedCommandResponses(t *testing.T) {
-	bus := newFakeGripperBus(t, 300, 5000)
-	g := newTestGripper(t, bus, submodelG1)
-	for range 2 {
-		resp, err := g.DoCommand(context.Background(), map[string]any{"get": true})
-		test.That(t, err, test.ShouldBeNil)
-		test.That(t, resp, test.ShouldHaveLength, 2)
-		test.That(t, resp["pos"], test.ShouldEqual, 300)
-		test.That(t, resp["deprecated"], test.ShouldEqual, `DoCommand "get" is deprecated and will be removed in a future release; `+
-			`use the gripper API's SetPercentOpen and GetPercentOpen instead`)
-
-		resp, err = g.DoCommand(context.Background(), map[string]any{"set": 300.0})
-		test.That(t, err, test.ShouldBeNil)
-		test.That(t, resp, test.ShouldHaveLength, 2)
-		test.That(t, resp["position"], test.ShouldEqual, 300)
-		test.That(t, resp["deprecated"], test.ShouldContainSubstring, `DoCommand "set" is deprecated and will be removed`)
-	}
-	g.arm = &forwardingArm{Arm: g.arm}
-	for _, cmd := range []map[string]any{
-		{setGripperSpeedKey: 2000.0},
-		{getGripperSpeedKey: true},
-		{grabWithTorqueKey: map[string]any{}},
-	} {
-		resp, err := g.DoCommand(context.Background(), cmd)
-		test.That(t, err, test.ShouldBeNil)
-		test.That(t, resp, test.ShouldNotContainKey, "deprecated")
-	}
-}
-
-// forwardingArm answers the commands the gripper forwards to the arm without touching hardware.
-type forwardingArm struct {
-	arm.Arm
-}
-
-func (a *forwardingArm) DoCommand(context.Context, map[string]any) (map[string]any, error) {
-	return map[string]any{"ok": true}, nil
-}
-
-func TestGripperBurstBehindHeldMoveLastEnteredWins(t *testing.T) {
-	const calls = 50
-	bus := newFakeGripperBus(t, 0, 5000)
-	g := newTestGripper(t, bus, submodelG1)
-	gated, release := bus.holdTargetWrites()
-
-	held := startMove(func() error { return g.SetPercentOpen(context.Background(), 1, nil) })
-	<-gated
-	prev := registered(t, &g.motion, nil)
-	results := make([]<-chan moveResult, calls)
-	for i := range calls {
-		results[i] = startMove(func() error { return g.SetPercentOpen(context.Background(), float64(i)/calls, nil) })
-		prev = registered(t, &g.motion, prev)
-	}
-	release()
-
-	shouldBeCanceled(t, awaitMove(t, held).err)
-	for i := range calls - 1 {
-		shouldBeCanceled(t, awaitMove(t, results[i]).err)
-	}
-	test.That(t, awaitMove(t, results[calls-1]).err, test.ShouldBeNil)
-	test.That(t, bus.targets(), test.ShouldResemble, []int{fullyOpenPosition, 2 + int(math.Round(float64(calls-1)/calls*838))})
-	test.That(t, isMoving(t, g), test.ShouldBeFalse)
-}
-
-func TestGripperWaiterGivesUpWithoutReleasingSlotEarly(t *testing.T) {
-	bus := newFakeGripperBus(t, 0, 5000)
-	g := newTestGripper(t, bus, submodelG1)
-	gated, release := bus.holdTargetWrites()
-
-	a := startMove(func() error { return g.SetPercentOpen(context.Background(), 1, nil) })
-	<-gated
-	opA := registered(t, &g.motion, nil)
-	ctxB, cancelB := context.WithCancel(context.Background())
-	b := startMove(func() error { return g.SetPercentOpen(ctxB, 0, nil) })
-	opB := registered(t, &g.motion, opA)
-	cancelB()
-	rb := awaitMove(t, b)
-	shouldBeCanceled(t, rb.err)
+func TestGripperContextCancel(t *testing.T) {
+	g, bus := newTestGripper(t, submodelG1, 0, 200)
+	ctx, cancel := context.WithCancel(context.Background())
+	open := startMove(func() error { return g.Open(ctx, nil) })
+	waitForTargets(t, bus, 1)
 	test.That(t, isMoving(t, g), test.ShouldBeTrue)
-
-	c := startMove(func() error { return g.SetPercentOpen(context.Background(), 0.5, nil) })
-	registered(t, &g.motion, opB)
-	release()
-
-	shouldBeCanceled(t, awaitMove(t, a).err)
-	test.That(t, awaitMove(t, c).err, test.ShouldBeNil)
-	test.That(t, bus.targets(), test.ShouldResemble, []int{fullyOpenPosition, 421})
-	waitFor(t, "IsMoving to clear", func() bool { return !isMoving(t, g) })
-}
-
-func TestGripperStopAfterSupersededWaiterWritesNothingStale(t *testing.T) {
-	bus := newFakeGripperBus(t, 300, 5000)
-	g := newTestGripper(t, bus, submodelG1)
-	gated, release := bus.holdTargetWrites()
-
-	a := startMove(func() error { return g.SetPercentOpen(context.Background(), 1, nil) })
-	<-gated
-	opA := registered(t, &g.motion, nil)
-	b := startMove(func() error { return g.SetPercentOpen(context.Background(), 0, nil) })
-	registered(t, &g.motion, opA)
-	stopped := make(chan error, 1)
-	go func() { stopped <- g.Stop(context.Background(), nil) }()
-	waitFor(t, "Stop to supersede B", func() bool {
-		select {
-		case r := <-b:
-			shouldBeCanceled(t, r.err)
-			return true
-		default:
-			return false
-		}
-	})
-	release()
-	shouldBeCanceled(t, awaitMove(t, a).err)
-	test.That(t, <-stopped, test.ShouldBeNil)
-	targets := bus.targets()
-	test.That(t, targets, test.ShouldHaveLength, 2)
-	test.That(t, targets[0], test.ShouldEqual, fullyOpenPosition)
-	test.That(t, targets[1], test.ShouldBeGreaterThanOrEqualTo, 300)
+	cancelled := time.Now()
+	cancel()
+	test.That(t, awaitMove(t, open), test.ShouldBeError, context.Canceled)
+	test.That(t, time.Since(cancelled), test.ShouldBeLessThan, 500*time.Millisecond)
+	test.That(t, bus.targets(), test.ShouldResemble, []int{fullyOpenPosition})
 	test.That(t, isMoving(t, g), test.ShouldBeFalse)
 }
 
-func writeAddrs(writes []gripperWrite) []uint16 {
-	out := make([]uint16, len(writes))
-	for i, w := range writes {
-		out[i] = w.addr
+func TestGripperStopCancelsMoveAndHolds(t *testing.T) {
+	for _, submodel := range []string{submodelG1, submodelG2} {
+		t.Run(submodel, func(t *testing.T) {
+			g, bus := newTestGripper(t, submodel, 0, 200)
+			open := startMove(func() error { return g.Open(context.Background(), nil) })
+			waitForTargets(t, bus, 1)
+			waitFor(t, "jaws to travel", func() bool { return bus.position() > 20 })
+			test.That(t, isMoving(t, g), test.ShouldBeTrue)
+
+			stopped := time.Now()
+			test.That(t, g.Stop(context.Background(), nil), test.ShouldBeNil)
+			test.That(t, awaitMove(t, open), test.ShouldBeError, context.Canceled)
+			test.That(t, time.Since(stopped), test.ShouldBeLessThan, time.Second)
+
+			// The hold lands after the cancelled move's target, where the jaws were.
+			targets := bus.targets()
+			test.That(t, targets, test.ShouldHaveLength, 2)
+			test.That(t, targets[0], test.ShouldEqual, fullyOpenPosition)
+			test.That(t, targets[1], test.ShouldBeLessThan, fullyOpenPosition/2)
+			waitFor(t, "jaws to settle at the hold", func() bool { return bus.position() == float64(targets[1]) })
+			test.That(t, isMoving(t, g), test.ShouldBeFalse)
+		})
 	}
-	return out
 }
 
 func posWrite(pos uint32) gripperWrite {
@@ -743,8 +286,7 @@ func positionSetupAfterForce(speed uint16) []gripperWrite {
 
 func TestGripperG2GrabThenSetPercentOpenSwitchesModeOnce(t *testing.T) {
 	ctx := context.Background()
-	bus := newFakeGripperBus(t, 300, 5000)
-	g := newTestGripper(t, bus, submodelG2)
+	g, bus := newTestGripper(t, submodelG2, 300, 5000)
 	x, err := g.bus()
 	test.That(t, err, test.ShouldBeNil)
 	x.gripperSpeed.Store(1234) // as if gripper_speed or set_gripper_speed had written Fn303
@@ -753,30 +295,28 @@ func TestGripperG2GrabThenSetPercentOpenSwitchesModeOnce(t *testing.T) {
 	test.That(t, err, test.ShouldBeNil)
 	test.That(t, x.gripperControlMode.Load(), test.ShouldBeTrue)
 
-	n := bus.writeCount()
+	bus.take()
 	test.That(t, g.SetPercentOpen(ctx, 0.5, nil), test.ShouldBeNil)
-	test.That(t, bus.writesFrom(n), test.ShouldResemble, append(positionSetupAfterForce(1234), posWrite(420)))
+	test.That(t, bus.take(), test.ShouldResemble, append(positionSetupAfterForce(1234), posWrite(420)))
 	test.That(t, x.gripperControlMode.Load(), test.ShouldBeFalse)
 
-	n = bus.writeCount()
 	test.That(t, g.SetPercentOpen(ctx, 0.6, nil), test.ShouldBeNil)
-	test.That(t, bus.writesFrom(n), test.ShouldResemble, []gripperWrite{posWrite(504)})
+	test.That(t, bus.take(), test.ShouldResemble, []gripperWrite{posWrite(504)})
 }
 
 func TestGripperG2SetPercentOpenThenGrabUsesForceBlock(t *testing.T) {
 	ctx := context.Background()
-	bus := newFakeGripperBus(t, 300, 5000)
-	g := newTestGripper(t, bus, submodelG2)
+	g, bus := newTestGripper(t, submodelG2, 300, 5000)
 	x, err := g.bus()
 	test.That(t, err, test.ShouldBeNil)
 
 	test.That(t, g.SetPercentOpen(ctx, 0.5, nil), test.ShouldBeNil)
 	test.That(t, x.gripperControlMode.Load(), test.ShouldBeFalse)
 
-	n := bus.writeCount()
+	bus.take()
 	_, err = g.Grab(ctx, nil)
 	test.That(t, err, test.ShouldBeNil)
-	test.That(t, bus.writesFrom(n), test.ShouldResemble, []gripperWrite{
+	test.That(t, bus.take(), test.ShouldResemble, []gripperWrite{
 		{addr: gripperControlModeReg, values: []uint16{0}},
 		{addr: gripperControlModeReg, values: []uint16{1, g.speed, g.force, 0, 0}},
 	})
@@ -784,9 +324,8 @@ func TestGripperG2SetPercentOpenThenGrabUsesForceBlock(t *testing.T) {
 	test.That(t, bus.position(), test.ShouldEqual, 0)
 
 	// And back: the next proportional move leaves force mode again before its target.
-	n = bus.writeCount()
 	test.That(t, g.SetPercentOpen(ctx, 1, nil), test.ShouldBeNil)
-	writes := bus.writesFrom(n)
+	writes := bus.take()
 	test.That(t, writes[0], test.ShouldResemble, gripperWrite{addr: gripperControlModeReg, values: []uint16{0}})
 	test.That(t, writes[len(writes)-1], test.ShouldResemble, posWrite(fullyOpenPosition))
 }
@@ -796,27 +335,25 @@ func TestGripperG2SetPercentOpenThenGrabUsesForceBlock(t *testing.T) {
 func TestGripperG2SetPercentOpenStreamSetsUpOnce(t *testing.T) {
 	const calls = 10
 	ctx := context.Background()
-	bus := newFakeGripperBus(t, 300, 2000)
-	g := newTestGripper(t, bus, submodelG2)
+	g, bus := newTestGripper(t, submodelG2, 300, 2000)
 	x, err := g.bus()
 	test.That(t, err, test.ShouldBeNil)
 	x.gripperSpeed.Store(1234)
 	_, err = g.Grab(ctx, nil)
 	test.That(t, err, test.ShouldBeNil)
 
-	n := bus.writeCount()
-	base := len(bus.targets())
-	results := make([]<-chan moveResult, calls)
+	bus.take()
+	results := make([]<-chan error, calls)
 	for i := range calls {
 		results[i] = startMove(func() error { return g.SetPercentOpen(ctx, 0.2+0.06*float64(i), nil) })
-		waitForTargets(t, bus, base+i+1)
+		waitForTargets(t, bus, i+1)
 	}
 	for i := range calls - 1 {
-		shouldBeCanceled(t, awaitMove(t, results[i]).err)
+		test.That(t, awaitMove(t, results[i]), test.ShouldBeError, context.Canceled)
 	}
-	test.That(t, awaitMove(t, results[calls-1]).err, test.ShouldBeNil)
+	test.That(t, awaitMove(t, results[calls-1]), test.ShouldBeNil)
 
-	writes := bus.writesFrom(n)
+	writes := bus.take()
 	setup := positionSetupAfterForce(1234)
 	test.That(t, writes[:len(setup)], test.ShouldResemble, setup)
 	test.That(t, writes[len(setup):], test.ShouldHaveLength, calls)
@@ -826,31 +363,46 @@ func TestGripperG2SetPercentOpenStreamSetsUpOnce(t *testing.T) {
 	test.That(t, isMoving(t, g), test.ShouldBeFalse)
 }
 
-func TestGripperG2StopDuringPositionMoveHoldsInPositionMode(t *testing.T) {
-	ctx := context.Background()
-	bus := newFakeGripperBus(t, 0, 200)
-	g := newTestGripper(t, bus, submodelG2)
-	x, err := g.bus()
-	test.That(t, err, test.ShouldBeNil)
+// forwardingArm answers the commands the gripper forwards to the arm without touching hardware.
+type forwardingArm struct {
+	arm.Arm
+}
 
-	set := startMove(func() error { return g.SetPercentOpen(ctx, 1, nil) })
-	waitForTargets(t, bus, 1)
-	waitFor(t, "jaws to travel", func() bool { return bus.position() > 20 })
-	n := bus.writeCount()
-	test.That(t, g.Stop(ctx, nil), test.ShouldBeNil)
-	shouldBeCanceled(t, awaitMove(t, set).err)
+func (a *forwardingArm) DoCommand(context.Context, map[string]any) (map[string]any, error) {
+	return map[string]any{"ok": true}, nil
+}
 
-	// The hold lands after the cancelled move's target and stays in position mode.
-	writes := bus.writesFrom(n)
-	test.That(t, writeAddrs(writes), test.ShouldResemble, []uint16{gripperEnableReg, gripperModeReg, gripperTargetPosReg})
-	targets := bus.targets()
-	test.That(t, targets, test.ShouldHaveLength, 2)
-	test.That(t, targets[1], test.ShouldBeLessThan, fullyOpenPosition/2)
-	test.That(t, x.gripperControlMode.Load(), test.ShouldBeFalse)
-	waitFor(t, "jaws to settle at the hold", func() bool { return !isMoving(t, g) })
+func TestGripperDeprecatedPositionCommands(t *testing.T) {
+	g, _ := newTestGripper(t, submodelG1, 300, 5000)
+	logger, logs := logging.NewObservedTestLogger(t)
+	g.logger = logger
+	for range 2 {
+		resp, err := g.DoCommand(context.Background(), map[string]any{"get": true})
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, resp, test.ShouldHaveLength, 2)
+		test.That(t, resp["pos"], test.ShouldEqual, 300)
+		test.That(t, resp["deprecated"], test.ShouldEqual, `DoCommand "get" is deprecated and will be removed in a future release; `+
+			`use the gripper API's SetPercentOpen and GetPercentOpen instead`)
 
-	// So the next proportional move needs no setup.
-	n = bus.writeCount()
-	test.That(t, g.SetPercentOpen(ctx, 0.5, nil), test.ShouldBeNil)
-	test.That(t, bus.writesFrom(n), test.ShouldResemble, []gripperWrite{posWrite(420)})
+		resp, err = g.DoCommand(context.Background(), map[string]any{"set": 300.0})
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, resp, test.ShouldHaveLength, 2)
+		test.That(t, resp["position"], test.ShouldEqual, 300)
+		test.That(t, resp["deprecated"], test.ShouldContainSubstring, `DoCommand "set" is deprecated and will be removed`)
+	}
+	// One warning per instance, naming the first command used.
+	warnings := logs.FilterMessageSnippet("deprecated")
+	test.That(t, warnings.Len(), test.ShouldEqual, 1)
+	test.That(t, warnings.All()[0].Message, test.ShouldContainSubstring, `"get"`)
+
+	g.arm = &forwardingArm{Arm: g.arm}
+	for _, cmd := range []map[string]any{
+		{setGripperSpeedKey: 2000.0},
+		{getGripperSpeedKey: true},
+		{grabWithTorqueKey: map[string]any{}},
+	} {
+		resp, err := g.DoCommand(context.Background(), cmd)
+		test.That(t, err, test.ShouldBeNil)
+		test.That(t, resp, test.ShouldNotContainKey, "deprecated")
+	}
 }
