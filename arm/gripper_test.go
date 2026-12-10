@@ -213,6 +213,10 @@ func TestGripperG2StopAfterCancelHoldsTravellingJaws(t *testing.T) {
 	test.That(t, g.Stop(context.Background(), nil), test.ShouldBeNil)
 	test.That(t, bus.targets(), test.ShouldHaveLength, 2)
 	test.That(t, bus.targets()[1], test.ShouldBeLessThan, fullyOpenPosition/2)
+	// Stopping a force-mode move holds through the force block, keeping the force limit.
+	writes := bus.writesFrom(0)
+	test.That(t, writes[len(writes)-1].addr, test.ShouldEqual, gripperControlModeReg)
+	test.That(t, writes[len(writes)-1].values, test.ShouldHaveLength, gripperForceControlRegs)
 	waitFor(t, "jaws to settle at the hold", func() bool { return !isMoving(t, g) })
 }
 
@@ -271,6 +275,10 @@ func TestGripperSetPercentOpenMapping(t *testing.T) {
 			test.That(t, g.SetPercentOpen(context.Background(), tc.percent, nil), test.ShouldBeNil)
 			targets := bus.targets()
 			test.That(t, targets[len(targets)-1], test.ShouldEqual, tc.want)
+			// A plain position move on both generations, never the G2 force block.
+			writes := bus.writesFrom(0)
+			test.That(t, writeAddrs(writes), test.ShouldNotContain, gripperControlModeReg)
+			test.That(t, writes[len(writes)-1].addr, test.ShouldEqual, gripperTargetPosReg)
 
 			got, err := g.PercentOpen(context.Background(), nil)
 			test.That(t, err, test.ShouldBeNil)
@@ -708,4 +716,141 @@ func TestGripperStopAfterSupersededWaiterWritesNothingStale(t *testing.T) {
 	test.That(t, targets[0], test.ShouldEqual, fullyOpenPosition)
 	test.That(t, targets[1], test.ShouldBeGreaterThanOrEqualTo, 300)
 	test.That(t, isMoving(t, g), test.ShouldBeFalse)
+}
+
+func writeAddrs(writes []gripperWrite) []uint16 {
+	out := make([]uint16, len(writes))
+	for i, w := range writes {
+		out[i] = w.addr
+	}
+	return out
+}
+
+func posWrite(pos uint32) gripperWrite {
+	return gripperWrite{addr: gripperTargetPosReg, values: []uint16{uint16(pos >> 16), uint16(pos & 0xFFFF)}}
+}
+
+// positionSetupAfterForce is what the first position move after a force-block
+// move writes before its target: clear FnC00, restore Fn303, enable, position mode.
+func positionSetupAfterForce(speed uint16) []gripperWrite {
+	return []gripperWrite{
+		{addr: gripperControlModeReg, values: []uint16{0}},
+		{addr: gripperSpeedReg, values: []uint16{speed}},
+		{addr: gripperEnableReg, values: []uint16{1}},
+		{addr: gripperModeReg, values: []uint16{0}},
+	}
+}
+
+func TestGripperG2GrabThenSetPercentOpenSwitchesModeOnce(t *testing.T) {
+	ctx := context.Background()
+	bus := newFakeGripperBus(t, 300, 5000)
+	g := newTestGripper(t, bus, submodelG2)
+	x, err := g.bus()
+	test.That(t, err, test.ShouldBeNil)
+	x.gripperSpeed.Store(1234) // as if gripper_speed or set_gripper_speed had written Fn303
+
+	_, err = g.Grab(ctx, nil)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, x.gripperControlMode.Load(), test.ShouldBeTrue)
+
+	n := bus.writeCount()
+	test.That(t, g.SetPercentOpen(ctx, 0.5, nil), test.ShouldBeNil)
+	test.That(t, bus.writesFrom(n), test.ShouldResemble, append(positionSetupAfterForce(1234), posWrite(420)))
+	test.That(t, x.gripperControlMode.Load(), test.ShouldBeFalse)
+
+	n = bus.writeCount()
+	test.That(t, g.SetPercentOpen(ctx, 0.6, nil), test.ShouldBeNil)
+	test.That(t, bus.writesFrom(n), test.ShouldResemble, []gripperWrite{posWrite(504)})
+}
+
+func TestGripperG2SetPercentOpenThenGrabUsesForceBlock(t *testing.T) {
+	ctx := context.Background()
+	bus := newFakeGripperBus(t, 300, 5000)
+	g := newTestGripper(t, bus, submodelG2)
+	x, err := g.bus()
+	test.That(t, err, test.ShouldBeNil)
+
+	test.That(t, g.SetPercentOpen(ctx, 0.5, nil), test.ShouldBeNil)
+	test.That(t, x.gripperControlMode.Load(), test.ShouldBeFalse)
+
+	n := bus.writeCount()
+	_, err = g.Grab(ctx, nil)
+	test.That(t, err, test.ShouldBeNil)
+	test.That(t, bus.writesFrom(n), test.ShouldResemble, []gripperWrite{
+		{addr: gripperControlModeReg, values: []uint16{0}},
+		{addr: gripperControlModeReg, values: []uint16{1, g.speed, g.force, 0, 0}},
+	})
+	test.That(t, x.gripperControlMode.Load(), test.ShouldBeTrue)
+	test.That(t, bus.position(), test.ShouldEqual, 0)
+
+	// And back: the next proportional move leaves force mode again before its target.
+	n = bus.writeCount()
+	test.That(t, g.SetPercentOpen(ctx, 1, nil), test.ShouldBeNil)
+	writes := bus.writesFrom(n)
+	test.That(t, writes[0], test.ShouldResemble, gripperWrite{addr: gripperControlModeReg, values: []uint16{0}})
+	test.That(t, writes[len(writes)-1], test.ShouldResemble, posWrite(fullyOpenPosition))
+}
+
+// A streamed G2 SetPercentOpen must not touch the control mode per call: that is
+// what restarted the grasp on every retarget and kept the jaws from moving.
+func TestGripperG2SetPercentOpenStreamSetsUpOnce(t *testing.T) {
+	const calls = 10
+	ctx := context.Background()
+	bus := newFakeGripperBus(t, 300, 2000)
+	g := newTestGripper(t, bus, submodelG2)
+	x, err := g.bus()
+	test.That(t, err, test.ShouldBeNil)
+	x.gripperSpeed.Store(1234)
+	_, err = g.Grab(ctx, nil)
+	test.That(t, err, test.ShouldBeNil)
+
+	n := bus.writeCount()
+	base := len(bus.targets())
+	results := make([]<-chan moveResult, calls)
+	for i := range calls {
+		results[i] = startMove(func() error { return g.SetPercentOpen(ctx, 0.2+0.06*float64(i), nil) })
+		waitForTargets(t, bus, base+i+1)
+	}
+	for i := range calls - 1 {
+		shouldBeCanceled(t, awaitMove(t, results[i]).err)
+	}
+	test.That(t, awaitMove(t, results[calls-1]).err, test.ShouldBeNil)
+
+	writes := bus.writesFrom(n)
+	setup := positionSetupAfterForce(1234)
+	test.That(t, writes[:len(setup)], test.ShouldResemble, setup)
+	test.That(t, writes[len(setup):], test.ShouldHaveLength, calls)
+	for _, w := range writes[len(setup):] {
+		test.That(t, w.addr, test.ShouldEqual, gripperTargetPosReg)
+	}
+	test.That(t, isMoving(t, g), test.ShouldBeFalse)
+}
+
+func TestGripperG2StopDuringPositionMoveHoldsInPositionMode(t *testing.T) {
+	ctx := context.Background()
+	bus := newFakeGripperBus(t, 0, 200)
+	g := newTestGripper(t, bus, submodelG2)
+	x, err := g.bus()
+	test.That(t, err, test.ShouldBeNil)
+
+	set := startMove(func() error { return g.SetPercentOpen(ctx, 1, nil) })
+	waitForTargets(t, bus, 1)
+	waitFor(t, "jaws to travel", func() bool { return bus.position() > 20 })
+	n := bus.writeCount()
+	test.That(t, g.Stop(ctx, nil), test.ShouldBeNil)
+	shouldBeCanceled(t, awaitMove(t, set).err)
+
+	// The hold lands after the cancelled move's target and stays in position mode.
+	writes := bus.writesFrom(n)
+	test.That(t, writeAddrs(writes), test.ShouldResemble, []uint16{gripperEnableReg, gripperModeReg, gripperTargetPosReg})
+	targets := bus.targets()
+	test.That(t, targets, test.ShouldHaveLength, 2)
+	test.That(t, targets[1], test.ShouldBeLessThan, fullyOpenPosition/2)
+	test.That(t, x.gripperControlMode.Load(), test.ShouldBeFalse)
+	waitFor(t, "jaws to settle at the hold", func() bool { return !isMoving(t, g) })
+
+	// So the next proportional move needs no setup.
+	n = bus.writeCount()
+	test.That(t, g.SetPercentOpen(ctx, 0.5, nil), test.ShouldBeNil)
+	test.That(t, bus.writesFrom(n), test.ShouldResemble, []gripperWrite{posWrite(420)})
 }
