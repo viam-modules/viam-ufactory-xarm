@@ -159,10 +159,6 @@ type xArm struct {
 	// times use the monotonic clock and survive wall-clock jumps.
 	stateWrite atomic.Pointer[time.Time]
 
-	// setupFailure is why setupMotion last failed to make the arm ready for
-	// motion, for Status; nil once the arm is ready again.
-	setupFailure atomic.Pointer[error]
-
 	// manualExit auto-exits manual mode after SetManualMode's enabledFor elapses
 	manualExit exitTimer
 

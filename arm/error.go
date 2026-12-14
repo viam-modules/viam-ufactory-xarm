@@ -7,8 +7,7 @@ import (
 	"go.uber.org/multierr"
 )
 
-// Controller error codes the module handles by name; armBoxErrorMap describes
-// them all.
+// Controller error codes the module handles by name.
 const (
 	errCodeEStopButton = 0x01
 	errCodeEStopIO     = 0x02

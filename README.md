@@ -193,7 +193,7 @@ The arm fails to start if it can't connect to the report port. If the stream dro
 
 ### Status
 
-`GetStatus` reports whether the arm will accept a move and, if not, why. It reads only what the module already holds, so it is cheap to poll and never clears an error itself.
+`GetStatus` reports whether the controller is reachable and free of errors and, if not, why. It reads only the latest report packet, so it is cheap to poll and never clears an error itself.
 
 ```json
 {
@@ -208,20 +208,17 @@ The arm fails to start if it can't connect to the report port. If the stream dro
 }
 ```
 
-`ready` is true when `not_ready_reasons` is empty. Each entry has a `reason`, a `message`, and the controller's error `code` when the controller raised one. The reasons are:
+`ready` is true when `not_ready_reasons` is empty. Each entry has a `reason`, a `message`, and the controller's error `code` when there is one. The reasons are:
 
 | Reason | Meaning |
 |---|---|
-| `disconnected` | No report packet in the last 2 seconds, or the last command could not reach the controller. The state of the arm is unknown. |
+| `disconnected` | No report packet in the last 2 seconds. The state of the arm is unknown. |
 | `estop` | Controller error C1, C2 or C3: an emergency stop button, IO or three-state switch. |
-| `fault` | Any other controller error, or the module's last attempt to ready the arm for motion failed. The second kind has no `code`. |
+| `fault` | Any other controller error. |
 
-Disabled servos, engaged brakes, a paused or stopped controller state, a warning and manual mode are not reasons, because the module puts them right before the next move. They count only once it has tried and failed.
+Disabled servos, engaged brakes, a paused or stopped controller state, a warning and manual mode are not reasons, because the module puts them right before the next move. If it can't, `ready` is still true and the move returns the error.
 
-How long a reason lasts depends on where it came from:
-
-- A controller error stays until something clears it. The module clears errors on each command, including joint position reads, so one that can be cleared, such as a collision, usually lasts under one poll. One that can't, such as an emergency stop that is still pressed, stays.
-- A failed attempt to ready the arm stays until a later attempt succeeds. A move, `Stop` and leaving manual mode each make one, so a client that waits for `ready` before moving must call `Stop` to retry.
+A controller error stays until a command clears it. The module tries on every command, including joint position reads and the `clear_error` DoCommand, so an error that can be cleared, such as a collision, usually lasts under one poll. One that can't, such as an emergency stop that is still pressed, stays. A client that only polls `GetStatus` must send one of those commands to see the arm become ready again.
 
 ### DoCommand Reference
 
