@@ -193,7 +193,7 @@ The arm fails to start if it can't connect to the report port. If the stream dro
 
 ### Status
 
-`GetStatus` reports whether the controller is reachable and free of errors and, if not, why. It reads only the latest report packet, so it is cheap to poll and never clears an error itself.
+`GetStatus` reports whether the controller is reachable and free of errors and, if not, why. It reads only the latest report packet and never clears an error itself.
 
 ```json
 {
@@ -216,9 +216,7 @@ The arm fails to start if it can't connect to the report port. If the stream dro
 | `estop` | Controller error C1, C2 or C3: an emergency stop button, IO or three-state switch. |
 | `fault` | Any other controller error. |
 
-Disabled servos, engaged brakes, a paused or stopped controller state, a warning and manual mode are not reasons, because the module puts them right before the next move. If it can't, `ready` is still true and the move returns the error.
-
-A controller error stays until a command clears it. The module tries on every command, including joint position reads and the `clear_error` DoCommand, so an error that can be cleared, such as a collision, usually lasts under one poll. One that can't, such as an emergency stop that is still pressed, stays. A client that only polls `GetStatus` must send one of those commands to see the arm become ready again.
+Disabled servos, engaged brakes, a paused or stopped controller state, a warning and manual mode are not reasons, because the module clears them itself before the next move.
 
 ### DoCommand Reference
 
