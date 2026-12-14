@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"math"
 	"net"
 	"os"
@@ -17,25 +18,25 @@ import (
 	"go.viam.com/test"
 )
 
-// buildReport returns a rich report packet of the given length with the fields
-// decodeReport reads filled in.
-func buildReport(length int, state, mode byte, load reportedTCPLoad) []byte {
+// buildRich returns a rich report packet of the given length with the fields
+// decodeRich reads filled in.
+func buildRich(length int, state, mode byte, load reportedTCPLoad) []byte {
 	pkt := make([]byte, length)
 	binary.BigEndian.PutUint32(pkt, uint32(length))
-	pkt[reportOffsetStateMode] = mode<<4 | state
+	pkt[richOffsetStateMode] = mode<<4 | state
 	for i, v := range []float64{load.MassKg, load.CenterOfGravityMM.X, load.CenterOfGravityMM.Y, load.CenterOfGravityMM.Z} {
-		off := reportOffsetTCPLoad + 4*i
+		off := richOffsetTCPLoad + 4*i
 		binary.LittleEndian.PutUint32(pkt[off:off+4], math.Float32bits(float32(v)))
 	}
-	pkt[reportOffsetCollisSens] = 3
-	pkt[reportOffsetTeachSens] = 1
+	pkt[richOffsetCollisSens] = 3
+	pkt[richOffsetTeachSens] = 1
 	return pkt
 }
 
 var g1Load = reportedTCPLoad{MassKg: 0.82, CenterOfGravityMM: r3.Vector{X: 1.5, Y: -2, Z: 48}}
 
-func TestDecodeReport(t *testing.T) {
-	r, err := decodeReport(buildReport(587, 2, 1, g1Load))
+func TestDecodeRich(t *testing.T) {
+	r, err := decodeRich(buildRich(587, 2, 1, g1Load))
 	test.That(t, err, test.ShouldBeNil)
 	test.That(t, r.State, test.ShouldEqual, 2)
 	test.That(t, r.Mode, test.ShouldEqual, 1)
@@ -43,13 +44,13 @@ func TestDecodeReport(t *testing.T) {
 	test.That(t, r.TCPLoad.CenterOfGravityMM, test.ShouldResemble, r3.Vector{X: 1.5, Y: -2, Z: 48})
 
 	t.Run("status fields", func(t *testing.T) {
-		pkt := buildReport(587, 2, 1, g1Load)
-		binary.BigEndian.PutUint16(pkt[reportOffsetCmdNum:], 0x0102)
-		pkt[reportOffsetBrake] = 0x3F
-		pkt[reportOffsetEnable] = 0x1F
-		pkt[reportOffsetErrorCode] = 0x16
-		pkt[reportOffsetWarnCode] = 0x0B
-		r, err := decodeReport(pkt)
+		pkt := buildRich(587, 2, 1, g1Load)
+		binary.BigEndian.PutUint16(pkt[richOffsetCmdNum:], 0x0102)
+		pkt[richOffsetBrake] = 0x3F
+		pkt[richOffsetEnable] = 0x1F
+		pkt[richOffsetErrorCode] = 0x16
+		pkt[richOffsetWarnCode] = 0x0B
+		r, err := decodeRich(pkt)
 		test.That(t, err, test.ShouldBeNil)
 		test.That(t, r.CmdNum, test.ShouldEqual, 0x0102)
 		test.That(t, r.BrakeMask, test.ShouldEqual, 0x3F)
@@ -59,42 +60,42 @@ func TestDecodeReport(t *testing.T) {
 	})
 
 	t.Run("too short", func(t *testing.T) {
-		_, err := decodeReport(buildReport(reportMinLength, 0, 0, g1Load)[:reportMinLength-1])
+		_, err := decodeRich(buildRich(richMinLength, 0, 0, g1Load)[:richMinLength-1])
 		test.That(t, err, test.ShouldNotBeNil)
 	})
 
 	for name, mutate := range map[string]func([]byte){
-		"bad state":       func(p []byte) { p[reportOffsetStateMode] = 0x0A },
-		"bad mode":        func(p []byte) { p[reportOffsetStateMode] = 0xC0 },
-		"bad collis sens": func(p []byte) { p[reportOffsetCollisSens] = 6 },
-		"bad teach sens":  func(p []byte) { p[reportOffsetTeachSens] = 6 },
+		"bad state":       func(p []byte) { p[richOffsetStateMode] = 0x0A },
+		"bad mode":        func(p []byte) { p[richOffsetStateMode] = 0xC0 },
+		"bad collis sens": func(p []byte) { p[richOffsetCollisSens] = 6 },
+		"bad teach sens":  func(p []byte) { p[richOffsetTeachSens] = 6 },
 	} {
 		t.Run(name, func(t *testing.T) {
-			pkt := buildReport(587, 0, 0, g1Load)
+			pkt := buildRich(587, 0, 0, g1Load)
 			mutate(pkt)
-			_, err := decodeReport(pkt)
+			_, err := decodeRich(pkt)
 			test.That(t, err, test.ShouldNotBeNil)
 		})
 	}
 }
 
 func TestReadyForMotion(t *testing.T) {
-	ready := controllerReport{State: reportStateSleeping, BrakeMask: 0x3F, EnableMask: 0x3F}
+	ready := richReport{State: reportStateSleeping, BrakeMask: 0x3F, EnableMask: 0x3F}
 	for name, tc := range map[string]struct {
-		r    func(controllerReport) controllerReport
+		r    func(richReport) richReport
 		axes int
 		want bool
 	}{
-		"idle with every joint live": {func(r controllerReport) controllerReport { return r }, 6, true},
-		"moving":                     {func(r controllerReport) controllerReport { r.State = reportStateMoving; return r }, 6, true},
-		"state 0":                    {func(r controllerReport) controllerReport { r.State = 0; return r }, 6, true},
-		"paused":                     {func(r controllerReport) controllerReport { r.State = 3; return r }, 6, false},
-		"stopped":                    {func(r controllerReport) controllerReport { r.State = 4; return r }, 6, false},
-		"not ready":                  {func(r controllerReport) controllerReport { r.State = 5; return r }, 6, false},
-		"one brake engaged":          {func(r controllerReport) controllerReport { r.BrakeMask = 0x3B; return r }, 6, false},
-		"one servo disabled":         {func(r controllerReport) controllerReport { r.EnableMask = 0x1F; return r }, 6, false},
-		"seventh joint not live":     {func(r controllerReport) controllerReport { return r }, 7, false},
-		"unused bits ignored":        {func(r controllerReport) controllerReport { r.BrakeMask = 0xBF; return r }, 6, true},
+		"idle with every joint live": {func(r richReport) richReport { return r }, 6, true},
+		"moving":                     {func(r richReport) richReport { r.State = reportStateMoving; return r }, 6, true},
+		"state 0":                    {func(r richReport) richReport { r.State = 0; return r }, 6, true},
+		"paused":                     {func(r richReport) richReport { r.State = 3; return r }, 6, false},
+		"stopped":                    {func(r richReport) richReport { r.State = 4; return r }, 6, false},
+		"not ready":                  {func(r richReport) richReport { r.State = 5; return r }, 6, false},
+		"one brake engaged":          {func(r richReport) richReport { r.BrakeMask = 0x3B; return r }, 6, false},
+		"one servo disabled":         {func(r richReport) richReport { r.EnableMask = 0x1F; return r }, 6, false},
+		"seventh joint not live":     {func(r richReport) richReport { return r }, 7, false},
+		"unused bits ignored":        {func(r richReport) richReport { r.BrakeMask = 0xBF; return r }, 6, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			test.That(t, tc.r(ready).readyForMotion(tc.axes), test.ShouldEqual, tc.want)
@@ -102,26 +103,31 @@ func TestReadyForMotion(t *testing.T) {
 	}
 }
 
+// readRichPacket reads one rich report packet into a fresh buffer.
+func readRichPacket(r io.Reader) ([]byte, error) {
+	return readPacket(r, make([]byte, richMaxLength), richMinLength, richMaxLength)
+}
+
 func TestReadReportPacket(t *testing.T) {
 	t.Run("reads exactly one packet", func(t *testing.T) {
-		first := buildReport(245, 0, 1, g1Load)
-		second := buildReport(245, 4, 0, reportedTCPLoad{})
-		pkt, err := readReportPacket(bytes.NewReader(append(append([]byte{}, first...), second...)))
+		first := buildRich(245, 0, 1, g1Load)
+		second := buildRich(245, 4, 0, reportedTCPLoad{})
+		pkt, err := readRichPacket(bytes.NewReader(append(append([]byte{}, first...), second...)))
 		test.That(t, err, test.ShouldBeNil)
 		test.That(t, pkt, test.ShouldResemble, first)
 	})
 
 	t.Run("length out of range", func(t *testing.T) {
-		for _, n := range []uint32{reportMinLength - 1, reportMaxLength + 1} {
+		for _, n := range []uint32{richMinLength - 1, richMaxLength + 1} {
 			var prefix [4]byte
 			binary.BigEndian.PutUint32(prefix[:], n)
-			_, err := readReportPacket(bytes.NewReader(prefix[:]))
+			_, err := readRichPacket(bytes.NewReader(prefix[:]))
 			test.That(t, err, test.ShouldNotBeNil)
 		}
 	})
 
 	t.Run("truncated body", func(t *testing.T) {
-		_, err := readReportPacket(bytes.NewReader(buildReport(245, 0, 0, g1Load)[:200]))
+		_, err := readRichPacket(bytes.NewReader(buildRich(245, 0, 0, g1Load)[:200]))
 		test.That(t, err, test.ShouldNotBeNil)
 	})
 }
@@ -168,9 +174,9 @@ func newFakeReportServer(t *testing.T, conns ...[][]byte) *fakeReportServer {
 	return s
 }
 
-func newTestReportStream(t *testing.T, addr string, staleAfter time.Duration) *reportStream {
+func newTestRichStream(t *testing.T, addr string, staleAfter time.Duration) *richStream {
 	t.Helper()
-	s := &reportStream{
+	s := &richStream{
 		addr:         addr,
 		logger:       logging.NewTestLogger(t),
 		staleAfter:   staleAfter,
@@ -182,7 +188,7 @@ func newTestReportStream(t *testing.T, addr string, staleAfter time.Duration) *r
 	return s
 }
 
-func waitForTCPLoadMass(t *testing.T, s *reportStream, want float64) {
+func waitForTCPLoadMass(t *testing.T, s *richStream, want float64) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
@@ -197,13 +203,13 @@ func waitForTCPLoadMass(t *testing.T, s *reportStream, want float64) {
 	}
 }
 
-func TestReportStream(t *testing.T) {
+func TestRichStream(t *testing.T) {
 	t.Run("streams the latest packet", func(t *testing.T) {
 		srv := newFakeReportServer(t, [][]byte{
-			buildReport(587, 0, 1, reportedTCPLoad{MassKg: 0.5}),
-			buildReport(587, 0, 1, g1Load),
+			buildRich(587, 0, 1, reportedTCPLoad{MassKg: 0.5}),
+			buildRich(587, 0, 1, g1Load),
 		})
-		s := newTestReportStream(t, srv.ln.Addr().String(), time.Second)
+		s := newTestRichStream(t, srv.ln.Addr().String(), time.Second)
 
 		test.That(t, s.waitForFirstReport(context.Background(), 2*time.Second), test.ShouldBeNil)
 		waitForTCPLoadMass(t, s, 0.82)
@@ -216,27 +222,27 @@ func TestReportStream(t *testing.T) {
 
 	t.Run("reconnects after the controller drops the connection", func(t *testing.T) {
 		srv := newFakeReportServer(t,
-			[][]byte{buildReport(587, 0, 0, g1Load)},
-			[][]byte{buildReport(587, 0, 0, reportedTCPLoad{MassKg: 0.61, CenterOfGravityMM: r3.Vector{Z: 53}})},
+			[][]byte{buildRich(587, 0, 0, g1Load)},
+			[][]byte{buildRich(587, 0, 0, reportedTCPLoad{MassKg: 0.61, CenterOfGravityMM: r3.Vector{Z: 53}})},
 		)
-		s := newTestReportStream(t, srv.ln.Addr().String(), time.Second)
+		s := newTestRichStream(t, srv.ln.Addr().String(), time.Second)
 		waitForTCPLoadMass(t, s, 0.61)
 	})
 
 	t.Run("reconnects after a misframed packet", func(t *testing.T) {
-		bad := buildReport(587, 0, 0, g1Load)
-		bad[reportOffsetStateMode] = 0xFF
+		bad := buildRich(587, 0, 0, g1Load)
+		bad[richOffsetStateMode] = 0xFF
 		srv := newFakeReportServer(t,
-			[][]byte{bad, buildReport(587, 0, 0, reportedTCPLoad{MassKg: 0.5})},
-			[][]byte{buildReport(587, 0, 0, g1Load)},
+			[][]byte{bad, buildRich(587, 0, 0, reportedTCPLoad{MassKg: 0.5})},
+			[][]byte{buildRich(587, 0, 0, g1Load)},
 		)
-		s := newTestReportStream(t, srv.ln.Addr().String(), time.Second)
+		s := newTestRichStream(t, srv.ln.Addr().String(), time.Second)
 		waitForTCPLoadMass(t, s, 0.82)
 	})
 
 	t.Run("goes stale when the controller stops sending", func(t *testing.T) {
-		srv := newFakeReportServer(t, [][]byte{buildReport(587, 0, 0, g1Load)})
-		s := newTestReportStream(t, srv.ln.Addr().String(), 100*time.Millisecond)
+		srv := newFakeReportServer(t, [][]byte{buildRich(587, 0, 0, g1Load)})
+		s := newTestRichStream(t, srv.ln.Addr().String(), 100*time.Millisecond)
 		waitForTCPLoadMass(t, s, 0.82)
 
 		time.Sleep(200 * time.Millisecond)
@@ -247,7 +253,7 @@ func TestReportStream(t *testing.T) {
 
 	t.Run("no report before the first packet", func(t *testing.T) {
 		srv := newFakeReportServer(t) // accepts but never sends
-		s := newTestReportStream(t, srv.ln.Addr().String(), time.Second)
+		s := newTestRichStream(t, srv.ln.Addr().String(), time.Second)
 		_, err := s.tcpLoad()
 		test.That(t, errors.Is(err, errNoReport), test.ShouldBeTrue)
 
@@ -262,7 +268,7 @@ func TestReportStream(t *testing.T) {
 		test.That(t, ln.Close(), test.ShouldBeNil)
 
 		start := time.Now()
-		s, err := newReportStream(context.Background(), addr, logging.NewTestLogger(t))
+		s, err := newRichStream(context.Background(), addr, logging.NewTestLogger(t))
 		test.That(t, err, test.ShouldNotBeNil)
 		test.That(t, s, test.ShouldBeNil)
 		test.That(t, time.Since(start), test.ShouldBeLessThan, reportDialTimeout)
@@ -272,17 +278,17 @@ func TestReportStream(t *testing.T) {
 		// The second connection closes without a packet, the path run logs at
 		// debug; the third one delivers again.
 		srv := newFakeReportServer(t,
-			[][]byte{buildReport(587, 0, 0, g1Load)},
+			[][]byte{buildRich(587, 0, 0, g1Load)},
 			[][]byte{},
-			[][]byte{buildReport(587, 0, 0, reportedTCPLoad{MassKg: 0.3})},
+			[][]byte{buildRich(587, 0, 0, reportedTCPLoad{MassKg: 0.3})},
 		)
-		s := newTestReportStream(t, srv.ln.Addr().String(), time.Second)
+		s := newTestRichStream(t, srv.ln.Addr().String(), time.Second)
 		waitForTCPLoadMass(t, s, 0.3)
 	})
 
 	t.Run("close returns while blocked on a silent connection", func(t *testing.T) {
 		srv := newFakeReportServer(t)
-		s := newTestReportStream(t, srv.ln.Addr().String(), time.Second)
+		s := newTestRichStream(t, srv.ln.Addr().String(), time.Second)
 		time.Sleep(50 * time.Millisecond) // let it connect and block on the read
 
 		closed := make(chan struct{})
@@ -299,7 +305,7 @@ func TestReportStream(t *testing.T) {
 	})
 
 	t.Run("nil stream", func(t *testing.T) {
-		var s *reportStream
+		var s *richStream
 		_, err := s.tcpLoad()
 		test.That(t, errors.Is(err, errNoReport), test.ShouldBeTrue)
 		_, err = s.waitForReport(context.Background(), time.Time{}, time.Second, nil)
@@ -308,32 +314,32 @@ func TestReportStream(t *testing.T) {
 	})
 }
 
-// newStoredReportStream returns a stream with no connection whose packets the
+// newStoredRichStream returns a stream with no connection whose packets the
 // test stores directly.
-func newStoredReportStream(t *testing.T) *reportStream {
+func newStoredRichStream(t *testing.T) *richStream {
 	t.Helper()
-	return &reportStream{logger: logging.NewTestLogger(t), staleAfter: time.Second}
+	return &richStream{logger: logging.NewTestLogger(t), staleAfter: time.Second}
 }
 
 func TestWaitForReport(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("accepts a packet received after since", func(t *testing.T) {
-		s := newStoredReportStream(t)
+		s := newStoredRichStream(t)
 		since := time.Now()
-		s.store(controllerReport{Mode: 1})
+		s.store(richReport{Mode: 1})
 		r, err := s.waitForReport(ctx, since, time.Second, nil)
 		test.That(t, err, test.ShouldBeNil)
 		test.That(t, r.Mode, test.ShouldEqual, 1)
 	})
 
 	t.Run("waits for a packet received after since", func(t *testing.T) {
-		s := newStoredReportStream(t)
-		s.store(controllerReport{Mode: 1})
+		s := newStoredRichStream(t)
+		s.store(richReport{Mode: 1})
 		since := time.Now()
 		go func() {
 			time.Sleep(100 * time.Millisecond)
-			s.store(controllerReport{Mode: 2})
+			s.store(richReport{Mode: 2})
 		}()
 		r, err := s.waitForReport(ctx, since, time.Second, nil)
 		test.That(t, err, test.ShouldBeNil)
@@ -341,22 +347,22 @@ func TestWaitForReport(t *testing.T) {
 	})
 
 	t.Run("waits for a packet that matches", func(t *testing.T) {
-		s := newStoredReportStream(t)
-		s.store(controllerReport{Mode: 1})
+		s := newStoredRichStream(t)
+		s.store(richReport{Mode: 1})
 		go func() {
 			time.Sleep(100 * time.Millisecond)
-			s.store(controllerReport{Mode: 2})
+			s.store(richReport{Mode: 2})
 		}()
-		r, err := s.waitForReport(ctx, time.Time{}, time.Second, func(r controllerReport) bool { return r.Mode == 2 })
+		r, err := s.waitForReport(ctx, time.Time{}, time.Second, func(r richReport) bool { return r.Mode == 2 })
 		test.That(t, err, test.ShouldBeNil)
 		test.That(t, r.Mode, test.ShouldEqual, 2)
 	})
 
 	t.Run("returns the last packet on timeout", func(t *testing.T) {
-		s := newStoredReportStream(t)
-		s.store(controllerReport{Mode: 1, State: 4})
+		s := newStoredRichStream(t)
+		s.store(richReport{Mode: 1, State: 4})
 		start := time.Now()
-		r, err := s.waitForReport(ctx, time.Time{}, 150*time.Millisecond, func(r controllerReport) bool { return r.Mode == 2 })
+		r, err := s.waitForReport(ctx, time.Time{}, 150*time.Millisecond, func(r richReport) bool { return r.Mode == 2 })
 		test.That(t, err, test.ShouldNotBeNil)
 		test.That(t, time.Since(start), test.ShouldBeGreaterThanOrEqualTo, 150*time.Millisecond)
 		test.That(t, r.Mode, test.ShouldEqual, 1)
@@ -364,18 +370,18 @@ func TestWaitForReport(t *testing.T) {
 	})
 
 	t.Run("times out with no packet since", func(t *testing.T) {
-		s := newStoredReportStream(t)
-		s.store(controllerReport{Mode: 1})
+		s := newStoredRichStream(t)
+		s.store(richReport{Mode: 1})
 		_, err := s.waitForReport(ctx, time.Now(), 100*time.Millisecond, nil)
 		test.That(t, err, test.ShouldNotBeNil)
 	})
 }
 
-// TestReportRateOnHardware measures how often a real controller sends rich
+// TestRichRateOnHardware measures how often a real controller sends rich
 // report packets. It runs only when XARM_HOST names a reachable controller:
 //
-//	XARM_HOST=192.168.1.10 go test ./arm -run TestReportRateOnHardware -v
-func TestReportRateOnHardware(t *testing.T) {
+//	XARM_HOST=192.168.1.10 go test ./arm -run TestRichRateOnHardware -v
+func TestRichRateOnHardware(t *testing.T) {
 	host := os.Getenv("XARM_HOST")
 	if host == "" {
 		t.Skip("set XARM_HOST to a controller's address to measure its report rate")
@@ -385,25 +391,25 @@ func TestReportRateOnHardware(t *testing.T) {
 	var d net.Dialer
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	conn, err := d.DialContext(ctx, "tcp", reportAddr(host))
+	conn, err := d.DialContext(ctx, "tcp", richAddr(host))
 	test.That(t, err, test.ShouldBeNil)
 	defer func() { _ = conn.Close() }()
 	test.That(t, conn.SetReadDeadline(time.Now().Add(30*time.Second)), test.ShouldBeNil)
 
 	// The first packet may have been queued before we connected, so start
 	// timing from it rather than from the dial.
-	pkt, err := readReportPacket(conn)
+	pkt, err := readRichPacket(conn)
 	test.That(t, err, test.ShouldBeNil)
 	prev := time.Now()
 	intervals := make([]time.Duration, 0, packets)
 	for range packets {
-		pkt, err = readReportPacket(conn)
+		pkt, err = readRichPacket(conn)
 		test.That(t, err, test.ShouldBeNil)
 		now := time.Now()
 		intervals = append(intervals, now.Sub(prev))
 		prev = now
 	}
-	r, err := decodeReport(pkt)
+	r, err := decodeRich(pkt)
 	test.That(t, err, test.ShouldBeNil)
 
 	slices.Sort(intervals)

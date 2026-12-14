@@ -70,8 +70,8 @@ func (x *xArm) autoExitManualMode() {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), autoExitTimeout)
 	defer cancel()
-	// Exit unless the report shows the arm already left manual mode; when the
-	// report is unavailable, exiting is the safe choice over leaving it compliant.
+	// Exit unless the rich report shows the arm already left manual mode; when
+	// the rich report is unavailable, exiting is the safe choice over leaving it compliant.
 	if r, err := x.reportAfterStateWrite(ctx); err == nil && r.Mode != manualMode {
 		return
 	}
