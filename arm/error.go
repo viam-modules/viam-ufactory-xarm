@@ -7,7 +7,14 @@ import (
 	"go.uber.org/multierr"
 )
 
-const errCodeCollision = 0x1F
+// Controller error codes the module handles by name; armBoxErrorMap describes
+// them all.
+const (
+	errCodeEStopButton = 0x01
+	errCodeEStopIO     = 0x02
+	errCodeEStopSwitch = 0x03
+	errCodeCollision   = 0x1F
+)
 
 // controllerError describes a controller error code the way UFACTORY Studio
 // shows it (C plus the decimal code), so users can look it up in UFACTORY's

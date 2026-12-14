@@ -159,6 +159,10 @@ type xArm struct {
 	// times use the monotonic clock and survive wall-clock jumps.
 	stateWrite atomic.Pointer[time.Time]
 
+	// setupFailure is why setupMotion last failed to make the arm ready for
+	// motion, for Status; nil once the arm is ready again.
+	setupFailure atomic.Pointer[error]
+
 	// manualExit auto-exits manual mode after SetManualMode's enabledFor elapses
 	manualExit exitTimer
 
@@ -1160,8 +1164,4 @@ func (x *xArm) Name() resource.Name {
 
 func (x *xArm) Properties(ctx context.Context, extra map[string]any) (arm.Properties, error) {
 	return arm.Properties{SupportManualMode: true, SupportCartesianCommands: true}, nil
-}
-
-func (x *xArm) Status(_ context.Context) (map[string]any, error) {
-	return map[string]any{}, nil
 }

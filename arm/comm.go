@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.uber.org/multierr"
@@ -119,6 +120,15 @@ type modbusConn struct {
 	lock sync.Mutex
 	conn net.Conn
 	tid  uint16
+
+	// failed is whether the last exchange with the controller failed.
+	failed atomic.Bool
+}
+
+// unreachable reports whether the last exchange with the controller failed. It
+// is false before the first one.
+func (m *modbusConn) unreachable() bool {
+	return m != nil && m.failed.Load()
 }
 
 func newModbusConn(addr string, logger logging.Logger, onReset func()) *modbusConn {
@@ -193,9 +203,15 @@ func (m *modbusConn) send(ctx context.Context, c cmd, checkError bool) (cmd, err
 	return resp, err
 }
 
-func (m *modbusConn) writeBytes(ctx context.Context, c cmd) (cmd, error) {
+func (m *modbusConn) writeBytes(ctx context.Context, c cmd) (_ cmd, err error) {
 	m.lock.Lock()
 	defer m.lock.Unlock()
+	defer func() {
+		// An exchange cut short by its caller says nothing about the link.
+		if err == nil || ctx.Err() == nil {
+			m.failed.Store(err != nil)
+		}
+	}()
 
 	if m.conn == nil { // THIS HAS TO BE DONE INSIDE THE LOCK
 		if err := m.connect(ctx); err != nil {
@@ -448,6 +464,7 @@ func (x *xArm) start(ctx context.Context, direct bool) error {
 
 	r, err := x.reportAfterStateWrite(ctx)
 	if err == nil && r.Mode == mode && r.ErrorCode == 0 && r.WarnCode == 0 && r.readyForMotion(x.dof) {
+		x.setupFailure.Store(nil)
 		return nil
 	}
 	if err != nil {
@@ -458,12 +475,14 @@ func (x *xArm) start(ctx context.Context, direct bool) error {
 
 // setupMotion clears errors, enables the servos and puts the arm in mode with
 // state 0, whatever the rich report says it is in.
-func (x *xArm) setupMotion(ctx context.Context, mode byte) error {
+func (x *xArm) setupMotion(ctx context.Context, mode byte) (err error) {
+	defer func() { x.recordSetup(ctx, err) }()
+
 	if err := x.checkReadyState(ctx, false); err != nil {
 		return err
 	}
 
-	err := x.toggleServos(ctx, true)
+	err = x.toggleServos(ctx, true)
 	if err != nil {
 		return err
 	}
@@ -482,6 +501,20 @@ func (x *xArm) setupMotion(ctx context.Context, mode byte) error {
 		return err
 	}
 	return x.confirmMode(ctx, mode)
+}
+
+// recordSetup remembers for Status whether setupMotion could make the arm ready
+// for motion. A failure that says nothing about the arm is not recorded: one cut
+// short by its caller, or one from a dropped connection, which Status reports
+// from the connection itself.
+func (x *xArm) recordSetup(ctx context.Context, err error) {
+	if err == nil {
+		x.setupFailure.Store(nil)
+		return
+	}
+	if ctx.Err() == nil && !x.cmdConn.unreachable() {
+		x.setupFailure.Store(&err)
+	}
 }
 
 // confirmMode waits for the rich report to show the controller in mode and
