@@ -214,6 +214,7 @@ The arm fails to start if it can't connect to the report port. If the stream dro
 |---|---|
 | `disconnected` | No report packet in the last 2 seconds. The state of the arm is unknown. |
 | `estop` | Controller error C1, C2 or C3: an emergency stop button, IO or three-state switch. |
+| `protective_stop` | Controller error C22, C31 or C35: self collision, collision or safety boundary. The module clears these on the next command, so it usually shows only briefly. |
 | `fault` | Any other controller error. |
 
 Disabled servos, engaged brakes, a paused or stopped controller state, a warning and manual mode are not reasons, because the module clears them itself before the next move.

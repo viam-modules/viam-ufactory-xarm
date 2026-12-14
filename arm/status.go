@@ -4,9 +4,10 @@ import "context"
 
 // Reasons Status gives for the arm not accepting a move.
 const (
-	reasonDisconnected = "disconnected"
-	reasonEStop        = "estop"
-	reasonFault        = "fault"
+	reasonDisconnected   = "disconnected"
+	reasonEStop          = "estop"
+	reasonProtectiveStop = "protective_stop"
+	reasonFault          = "fault"
 )
 
 // faultReason classifies a non-zero controller error code.
@@ -14,6 +15,8 @@ func faultReason(code byte) string {
 	switch code {
 	case errCodeEStopButton, errCodeEStopIO, errCodeEStopSwitch:
 		return reasonEStop
+	case errCodeSelfCollision, errCodeCollision, errCodeSafetyBoundary:
+		return reasonProtectiveStop
 	default:
 		return reasonFault
 	}

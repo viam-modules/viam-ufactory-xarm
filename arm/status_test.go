@@ -66,7 +66,21 @@ func TestStatus(t *testing.T) {
 			name: "collision nothing has cleared yet",
 			r:    richReport{ErrorCode: errCodeCollision},
 			want: notReady(map[string]any{
-				"reason": reasonFault, "code": 31.0, "message": "xArm: Collision Caused Abnormal Current (C31)",
+				"reason": reasonProtectiveStop, "code": 31.0, "message": "xArm: Collision Caused Abnormal Current (C31)",
+			}),
+		},
+		{
+			name: "self collision",
+			r:    richReport{ErrorCode: errCodeSelfCollision},
+			want: notReady(map[string]any{
+				"reason": reasonProtectiveStop, "code": 22.0, "message": "xArm: Self Collision Error (C22)",
+			}),
+		},
+		{
+			name: "safety boundary",
+			r:    richReport{ErrorCode: errCodeSafetyBoundary},
+			want: notReady(map[string]any{
+				"reason": reasonProtectiveStop, "code": 35.0, "message": "xArm: Safety Boundary Limit (C35)",
 			}),
 		},
 		{

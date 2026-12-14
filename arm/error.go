@@ -9,10 +9,12 @@ import (
 
 // Controller error codes the module handles by name.
 const (
-	errCodeEStopButton = 0x01
-	errCodeEStopIO     = 0x02
-	errCodeEStopSwitch = 0x03
-	errCodeCollision   = 0x1F
+	errCodeEStopButton    = 0x01
+	errCodeEStopIO        = 0x02
+	errCodeEStopSwitch    = 0x03
+	errCodeSelfCollision  = 0x16
+	errCodeCollision      = 0x1F
+	errCodeSafetyBoundary = 0x23
 )
 
 // controllerError describes a controller error code the way UFACTORY Studio
