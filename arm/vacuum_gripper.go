@@ -9,6 +9,7 @@ import (
 	"github.com/golang/geo/r3"
 	"go.viam.com/rdk/components/arm"
 	"go.viam.com/rdk/components/gripper"
+	rdkgrpc "go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
@@ -220,6 +221,21 @@ func (g *myVacuumGripper) Close(ctx context.Context) error {
 
 func (g *myVacuumGripper) DoCommand(ctx context.Context, cmd map[string]any) (map[string]any, error) {
 	return map[string]any{}, nil
+}
+
+// SetPercentOpen is not implemented, so viam-server falls back to Open and Grab.
+func (g *myVacuumGripper) SetPercentOpen(context.Context, float64, map[string]any) error {
+	return rdkgrpc.UnimplementedError
+}
+
+// PercentOpen is not implemented.
+func (g *myVacuumGripper) PercentOpen(context.Context, map[string]any) (float64, error) {
+	return 0, rdkgrpc.UnimplementedError
+}
+
+// Properties says the gripper moves between open and closed only.
+func (g *myVacuumGripper) Properties(context.Context, map[string]any) (gripper.Properties, error) {
+	return gripper.Properties{}, nil
 }
 
 func (g *myVacuumGripper) IsMoving(context.Context) (bool, error) {
