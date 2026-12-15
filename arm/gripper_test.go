@@ -66,3 +66,26 @@ func TestAtMoveG2Goal(t *testing.T) {
 		})
 	}
 }
+
+func TestG2MoveIgnored(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status uint16
+		pos    int
+		goal   int
+		want   bool
+	}{
+		{"open already open", gripperStateStop, 838, fullyOpenPosition, false},
+		// Cappuccina: the force-control open was accepted and the jaws stayed closed on nothing.
+		{"open stuck closed on nothing", gripperStateStop, 356, fullyOpenPosition, true},
+		// The jaws stay shut on the item they hold.
+		{"open stuck holding", gripperStateDetected, 577, fullyOpenPosition, true},
+		{"grab already holding", gripperStateDetected, 577, 0, false},
+		{"grab already closed on nothing", gripperStateStop, 3, 0, false},
+		{"grab stuck open", gripperStateStop, 840, 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			test.That(t, g2MoveIgnored(tc.status, tc.pos, tc.goal), test.ShouldEqual, tc.want)
+		})
+	}
+}
