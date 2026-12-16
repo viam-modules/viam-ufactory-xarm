@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"slices"
@@ -204,6 +205,10 @@ func (m *modbusConn) writeBytes(ctx context.Context, c cmd) (cmd, error) {
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return cmd{}, err
+	}
+
 	b := c.bytes()
 	// add deadline so we aren't waiting forever
 	if err := m.conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
@@ -214,12 +219,16 @@ func (m *modbusConn) writeBytes(ctx context.Context, c cmd) (cmd, error) {
 		m.resetConnection()
 		return cmd{}, err
 	}
-	return m.responseInLock(ctx)
+	return m.responseInLock()
 }
 
-func (m *modbusConn) responseInLock(ctx context.Context) (cmd, error) {
-	buf, err := utils.ReadBytes(ctx, m.conn, 7)
-	if err != nil {
+// responseInLock reads the reply to the request just written. It ignores the caller's context on
+// purpose: a reply abandoned mid-read leaves its bytes on the socket, so the connection has to be
+// reset, which drops every caller sharing it and makes the arm re-push its controller settings.
+// The socket deadline set in writeBytes bounds the read instead.
+func (m *modbusConn) responseInLock() (cmd, error) {
+	buf := make([]byte, 7)
+	if _, err := io.ReadFull(m.conn, buf); err != nil {
 		m.resetConnection()
 		return cmd{}, err
 	}
@@ -228,12 +237,16 @@ func (m *modbusConn) responseInLock(ctx context.Context) (cmd, error) {
 	c.prot = binary.BigEndian.Uint16(buf[2:4])
 	c.reg = buf[6]
 	length := binary.BigEndian.Uint16(buf[4:6])
-	c.params, err = utils.ReadBytes(ctx, m.conn, int(length-1))
-	if err != nil {
+	if length == 0 {
+		m.resetConnection()
+		return cmd{}, errors.New("modbus reply header has a zero length")
+	}
+	c.params = make([]byte, length-1)
+	if _, err := io.ReadFull(m.conn, c.params); err != nil {
 		m.resetConnection()
 		return cmd{}, err
 	}
-	return c, err
+	return c, nil
 }
 
 // getErrorParams queries the GetError register on this connection. Used by
@@ -1397,6 +1410,7 @@ const (
 	gripperSpeedReg       uint16 = 0x0303 // Fn303 position-mode speed
 	gripperControlModeReg uint16 = 0x0C00 // FnC00, first word of the force-control block
 	gripperEnableReg      uint16 = 0x0100
+	gripperResetErrorReg  uint16 = 0x0109
 	gripperModeReg        uint16 = 0x0101
 	gripperTargetPosReg   uint16 = 0x0700
 	gripperCurrentPosReg  uint16 = 0x0702
@@ -1438,6 +1452,16 @@ func (x *xArm) writeGripperRegisters(ctx context.Context, addr uint16, values []
 	return nil
 }
 
+// resetGripperError clears the gripper's latched error, which leaves it
+// disabled, and enables it again. It is the SDK's clean_gripper_error followed
+// by set_gripper_enable.
+func (x *xArm) resetGripperError(ctx context.Context) error {
+	if err := x.writeGripperRegisters(ctx, gripperResetErrorReg, []uint16{1}); err != nil {
+		return err
+	}
+	return x.enableGripper(ctx)
+}
+
 func (x *xArm) enableGripper(ctx context.Context) error {
 	return x.writeGripperRegisters(ctx, gripperEnableReg, []uint16{1})
 }
@@ -1476,6 +1500,9 @@ func (x *xArm) getGripperSpeed(ctx context.Context) (uint16, error) {
 
 // Standard-gripper status register (0x0000).
 const standardGripperStatusReg uint16 = 0x0000
+
+// gripperErrorReg holds the gripper's error code; 0 means no error.
+const gripperErrorReg uint16 = 0x000F
 
 // gripperReadHeaderLen is the number of bytes ahead of the register payload in a
 // gripper-bus read response:

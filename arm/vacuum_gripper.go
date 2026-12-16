@@ -148,8 +148,7 @@ func (g *myVacuumGripper) Grab(ctx context.Context, extra map[string]any) (bool,
 	defer done()
 
 	{
-		// Uncancelled so a cancel mid-exchange cannot reset the arm connection.
-		_, err := g.arm.DoCommand(context.WithoutCancel(ctx), map[string]any{
+		_, err := g.arm.DoCommand(ctx, map[string]any{
 			grabVacuumKey:     true,
 			connectionTypeKey: string(g.connType),
 		})
@@ -165,7 +164,7 @@ func (g *myVacuumGripper) Grab(ctx context.Context, extra map[string]any) (bool,
 	}
 	deadline := time.Now().Add(timeout)
 	for {
-		status, err := g.IsHoldingSomething(context.WithoutCancel(ctx), nil)
+		status, err := g.IsHoldingSomething(ctx, nil)
 		if err != nil {
 			return false, err
 		}
@@ -185,8 +184,7 @@ func (g *myVacuumGripper) Open(ctx context.Context, extra map[string]any) error 
 	defer done()
 
 	{
-		// Uncancelled so a cancel mid-exchange cannot reset the arm connection.
-		_, err := g.arm.DoCommand(context.WithoutCancel(ctx), map[string]any{
+		_, err := g.arm.DoCommand(ctx, map[string]any{
 			openVacuumKey:     true,
 			connectionTypeKey: string(g.connType),
 		})

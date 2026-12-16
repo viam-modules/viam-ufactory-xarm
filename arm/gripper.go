@@ -2,6 +2,7 @@ package arm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -185,8 +186,7 @@ func newGripperLite(ctx context.Context, deps resource.Dependencies, config reso
 func (g *myGripperLite) Grab(ctx context.Context, extra map[string]any) (bool, error) {
 	ctx, done := g.opMgr.New(ctx)
 	defer done()
-	// Uncancelled so a cancel mid-exchange cannot reset the arm connection.
-	if _, err := g.arm.DoCommand(context.WithoutCancel(ctx), map[string]any{
+	if _, err := g.arm.DoCommand(ctx, map[string]any{
 		gripperLiteActionKey: gripperLiteActionClose,
 	}); err != nil {
 		return false, err
@@ -197,7 +197,7 @@ func (g *myGripperLite) Grab(ctx context.Context, extra map[string]any) (bool, e
 func (g *myGripperLite) Open(ctx context.Context, extra map[string]any) error {
 	ctx, done := g.opMgr.New(ctx)
 	defer done()
-	_, err := g.arm.DoCommand(context.WithoutCancel(ctx), map[string]any{
+	_, err := g.arm.DoCommand(ctx, map[string]any{
 		gripperLiteActionKey: gripperLiteActionOpen,
 	})
 	return err
@@ -271,7 +271,7 @@ func (g *myGripperLite) Properties(context.Context, map[string]any) (gripper.Pro
 // Stop cancels any call in flight and drives both gripper outputs low.
 func (g *myGripperLite) Stop(ctx context.Context, extra map[string]any) error {
 	g.opMgr.CancelRunning(ctx)
-	_, err := g.arm.DoCommand(context.WithoutCancel(ctx), map[string]any{
+	_, err := g.arm.DoCommand(ctx, map[string]any{
 		gripperLiteActionKey: gripperLiteActionStop,
 	})
 	return err
@@ -563,7 +563,8 @@ func writeForceControlBlock(ctx context.Context, x *xArm, speed, force uint16, p
 }
 
 // moveG2 issues the force block-write and waits on the status register,
-// returning the status that ended the move.
+// returning the status that ended the move. A move the gripper ignored or
+// faulted on is retried once after clearing the gripper's errors.
 func (g *myGripper) moveG2(ctx context.Context, goal int) (uint16, error) {
 	ctx, done := g.opMgr.New(ctx)
 	defer done()
@@ -572,20 +573,82 @@ func (g *myGripper) moveG2(ctx context.Context, goal int) (uint16, error) {
 	if err != nil {
 		return 0, err
 	}
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
 	g.unsettled.Store(true)
-	// Uncancelled so a supersede mid-exchange cannot reset the shared connection.
-	if err := writeForceControlBlock(context.WithoutCancel(ctx), x, g.speed, g.force, uint32(goal)); err != nil { //nolint:gosec // goal is 0..850.
-		return 0, err
+	status, err := g.writeG2Move(ctx, x, goal)
+	if errors.Is(err, errG2MoveIgnored) || errors.Is(err, errGripperFault) {
+		g.logger.Warnf("%v; clearing gripper errors, re-enabling it and retrying the move", err)
+		if err := x.resetGripperError(ctx); err != nil {
+			return status, fmt.Errorf("reset gripper after a failed move: %w", err)
+		}
+		status, err = g.writeG2Move(ctx, x, goal)
 	}
-
-	status, err := g.waitForStatus(ctx, goal, gripperStatusTimeout)
 	if err == nil {
 		g.unsettled.Store(false)
 	}
 	return status, err
+}
+
+var (
+	errG2MoveIgnored = errors.New("gripper did not move")
+	errGripperFault  = errors.New("gripper reported a fault")
+)
+
+// writeG2Move issues one force block-write toward goal and waits for it to
+// finish. It fails with errG2MoveIgnored when the jaws never moved and are not
+// where the move should have left them.
+func (g *myGripper) writeG2Move(ctx context.Context, x *xArm, goal int) (uint16, error) {
+	if err := writeForceControlBlock(ctx, x, g.speed, g.force, uint32(goal)); err != nil { //nolint:gosec // goal is 0..850.
+		return 0, err
+	}
+	status, started, err := g.waitForStatus(ctx, goal, gripperStatusTimeout)
+	if err != nil || started {
+		return status, err
+	}
+	pos, err := g.getPosition(ctx)
+	if err != nil {
+		return status, err
+	}
+	if g2MoveIgnored(status, pos, goal) {
+		return status, fmt.Errorf("%w toward %d: still at %d (status 0x%04x, %s)",
+			errG2MoveIgnored, goal, pos, status, g.registerDiagnostics(ctx))
+	}
+	return status, nil
+}
+
+// g2MoveIgnored reports whether a G2 move that never entered motion left the
+// jaws somewhere it should not have. Motion not starting is fine when the jaws
+// were already at the goal, or when a Grab finds them already holding an object
+// short of it. An Open that leaves them holding is not fine: that is the jaws
+// staying shut on what they hold.
+func g2MoveIgnored(status uint16, pos, goal int) bool {
+	if math.Abs(float64(pos-goal)) <= gripperGoalTolerance {
+		return false
+	}
+	closing := goal < pos
+	return !closing || status&gripperStateMask != gripperStateDetected
+}
+
+// registerDiagnostics describes the gripper's error code and enable flag for an
+// error message. The reads are best-effort: a failed read is reported in place
+// of its value.
+func (g *myGripper) registerDiagnostics(ctx context.Context) string {
+	x, err := g.bus()
+	if err != nil {
+		return err.Error()
+	}
+	read := func(name string, addr uint16) string {
+		r, err := x.readGripperRegisters(ctx, addr, 1)
+		switch {
+		case err != nil:
+			return fmt.Sprintf("%s read failed: %v", name, err)
+		case r.exception != 0:
+			return fmt.Sprintf("%s read rejected with Modbus exception 0x%02X", name, r.exception)
+		case len(r.words()) != 1:
+			return fmt.Sprintf("%s read: bad response %v", name, r.params)
+		}
+		return fmt.Sprintf("%s 0x%04x", name, r.words()[0])
+	}
+	return read("error code", gripperErrorReg) + ", " + read("enable", gripperEnableReg)
 }
 
 // atMoveG2Goal reports whether the jaws are already idle at goal, letting
@@ -605,44 +668,41 @@ func atMoveG2Goal(status uint16, pos, goal int) bool {
 // write the gripper has not begun moving, so its status and position still
 // describe the previous pose. If motion never starts, the move is done as soon
 // as the jaws read idle at the goal (see atMoveG2Goal); otherwise the SDKs give
-// up after 20 polls and call it done, and we do the same.
-func (g *myGripper) waitForStatus(ctx context.Context, goal int, timeout time.Duration) (uint16, error) {
+// up after 20 polls and call it done, and we do the same. started=false tells
+// the caller to check where the jaws actually are.
+func (g *myGripper) waitForStatus(ctx context.Context, goal int, timeout time.Duration) (status uint16, started bool, err error) {
 	const pollInterval = 100 * time.Millisecond
 	const notStartedPolls = 20
 
-	started := false
 	notStarted := 0
 	deadline := time.Now().Add(timeout)
-	var status uint16
 
-	busCtx := context.WithoutCancel(ctx)
 	for time.Now().Before(deadline) {
 		if !utils.SelectContextOrWait(ctx, pollInterval) {
-			return status, ctx.Err()
+			return status, started, ctx.Err()
 		}
-		var err error
-		if status, err = g.getStatus(busCtx); err != nil {
-			return status, err
+		if status, err = g.getStatus(ctx); err != nil {
+			return status, started, err
 		}
 		switch status & gripperStateMask {
 		case gripperStateFault:
-			return status, fmt.Errorf("gripper reported a fault (status 0x%04x)", status)
+			return status, started, fmt.Errorf("%w (status 0x%04x, %s)", errGripperFault, status, g.registerDiagnostics(ctx))
 		case gripperStateMotion:
 			started = true
 		default: // gripperStateStop or gripperStateDetected
 			if started {
-				return status, nil
+				return status, true, nil
 			}
-			if pos, err := g.getPosition(busCtx); err == nil && atMoveG2Goal(status, pos, goal) {
-				return status, nil
+			if pos, err := g.getPosition(ctx); err == nil && atMoveG2Goal(status, pos, goal) {
+				return status, false, nil
 			}
 			notStarted++
 			if notStarted >= notStartedPolls {
-				return status, nil
+				return status, false, nil
 			}
 		}
 	}
-	return status, fmt.Errorf("gripper move did not complete within %s (status 0x%04x)", timeout, status)
+	return status, started, fmt.Errorf("gripper move did not complete within %s (status 0x%04x)", timeout, status)
 }
 
 func (g *myGripper) getStatus(ctx context.Context) (uint16, error) {
@@ -686,12 +746,11 @@ func (g *myGripper) goToPositionOp(ctx context.Context, goal int) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	busCtx := context.WithoutCancel(ctx)
 	// Only the first move after a force-block write (G2 Open/Grab, grab_with_torque,
 	// a reconnect) or a failed move pays for setup; setupGripper then clears FnC00
 	// and re-applies the Fn303 speed the block reset. Streamed moves skip it.
 	if !g.positionModeReady.Load() || x.gripperControlMode.Load() {
-		if err := x.setupGripper(busCtx); err != nil {
+		if err := x.setupGripper(ctx); err != nil {
 			return 0, err
 		}
 		g.positionModeReady.Store(true)
@@ -700,7 +759,7 @@ func (g *myGripper) goToPositionOp(ctx context.Context, goal int) (int, error) {
 		return 0, err
 	}
 	g.unsettled.Store(true)
-	if err := x.setGripperPosition(busCtx, uint32(goal)); err != nil { //nolint:gosec // goal is 0..850.
+	if err := x.setGripperPosition(ctx, uint32(goal)); err != nil { //nolint:gosec // goal is 0..850.
 		return 0, err
 	}
 
@@ -715,7 +774,7 @@ func (g *myGripper) goToPositionOp(ctx context.Context, goal int) (int, error) {
 			return 0, ctx.Err()
 		}
 
-		pos, err := g.getPosition(busCtx)
+		pos, err := g.getPosition(ctx)
 		if err != nil {
 			return 0, err
 		}
@@ -853,8 +912,7 @@ func (g *myGripper) holdPosition(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	busCtx := context.WithoutCancel(ctx)
-	pos, err := g.getPosition(busCtx)
+	pos, err := g.getPosition(ctx)
 	if err != nil {
 		return err
 	}
@@ -863,13 +921,13 @@ func (g *myGripper) holdPosition(ctx context.Context) error {
 	}
 	target := uint32(max(pos, 0)) //nolint:gosec // clamped non-negative.
 	if g.submodel() == submodelG2 && x.gripperControlMode.Load() {
-		return writeForceControlBlock(busCtx, x, g.speed, g.force, target)
+		return writeForceControlBlock(ctx, x, g.speed, g.force, target)
 	}
-	if err := x.setupGripper(busCtx); err != nil {
+	if err := x.setupGripper(ctx); err != nil {
 		g.positionModeReady.Store(false)
 		return err
 	}
-	return x.setGripperPosition(busCtx, target)
+	return x.setGripperPosition(ctx, target)
 }
 
 func (g *myGripper) Geometries(ctx context.Context, _ map[string]any) ([]spatialmath.Geometry, error) {
