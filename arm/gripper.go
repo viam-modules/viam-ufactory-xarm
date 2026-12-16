@@ -225,8 +225,8 @@ func (g *myGripper) bus() (*xArm, error) {
 
 // submodel is submodelG1 or submodelG2 and selects the Open/Grab protocol: G1
 // uses the plain Fn700 position move plus a position-stall poll, G2 the force
-// block-write plus the status register. Proportional moves (moveTo) use the
-// Fn700 move on both.
+// block-write plus the status register. SetPercentOpen uses the Fn700 move on
+// both.
 func (g *myGripper) submodel() string {
 	return g.detected.submodel
 }
@@ -240,6 +240,8 @@ func (g *myGripper) closedPosition() int {
 }
 
 func (g *myGripper) Grab(ctx context.Context, extra map[string]any) (bool, error) {
+	ctx, done := g.opMgr.New(ctx)
+	defer done()
 	if g.submodel() == submodelG2 {
 		status, err := g.moveG2(ctx, g.closedPosition())
 		if err != nil {
@@ -257,6 +259,8 @@ func (g *myGripper) Grab(ctx context.Context, extra map[string]any) (bool, error
 }
 
 func (g *myGripper) Open(ctx context.Context, extra map[string]any) error {
+	ctx, done := g.opMgr.New(ctx)
+	defer done()
 	if g.submodel() == submodelG2 {
 		_, err := g.moveG2(ctx, fullyOpenPosition)
 		return err
@@ -274,25 +278,19 @@ func validatePercentOpen(percentOpen float64) error {
 }
 
 // SetPercentOpen maps 0.0 onto where Grab closes to and 1.0 onto where Open
-// opens to, and moves there with a plain position move on both generations (see
-// moveTo). It blocks until the move settles and is superseded by any later move or Stop.
+// opens to, and moves there with a plain Fn700 position move on both
+// generations. It blocks until the move settles and is superseded by any later
+// move or Stop. A G2 does not use its force block here: every force-block write
+// restarts the grasp, so a G2 retargeted that way at teleop rates (~20 Hz)
+// barely moves until the stream pauses.
 func (g *myGripper) SetPercentOpen(ctx context.Context, percentOpen float64, extra map[string]any) error {
 	if err := validatePercentOpen(percentOpen); err != nil {
 		return err
 	}
+	ctx, done := g.opMgr.New(ctx)
+	defer done()
 	closed := g.closedPosition()
-	return g.moveTo(ctx, closed+int(math.Round(percentOpen*float64(fullyOpenPosition-closed))))
-}
-
-// moveTo moves the jaws to a raw 0..850 position with a plain Fn700 position
-// move on both generations, so a streamed caller can retarget mid-move. A G2's
-// Open and Grab use the force block instead, but every force-block write restarts
-// the grasp from a 0->1 enable transition, so a G2 retargeted that way at teleop
-// rates (~20 Hz) barely moves until the stream pauses. The first position move
-// after a force-block move clears the control mode and restores the speed once;
-// see setupGripper.
-func (g *myGripper) moveTo(ctx context.Context, goal int) error {
-	_, err := g.goToPosition(ctx, goal)
+	_, err := g.goToPosition(ctx, closed+int(math.Round(percentOpen*float64(fullyOpenPosition-closed))))
 	return err
 }
 
@@ -381,9 +379,6 @@ func writeForceControlBlock(ctx context.Context, x *xArm, speed, force uint16, p
 // returning the status that ended the move. A move the gripper ignored or
 // faulted on is retried once after clearing the gripper's errors.
 func (g *myGripper) moveG2(ctx context.Context, goal int) (uint16, error) {
-	ctx, done := g.opMgr.New(ctx)
-	defer done()
-
 	x, err := g.bus()
 	if err != nil {
 		return 0, err
@@ -540,18 +535,7 @@ func (g *myGripper) getStatus(ctx context.Context) (uint16, error) {
 }
 
 // goToPosition issues a plain Fn700 position move and polls until the jaws reach goal or stall.
-func (g *myGripper) goToPosition(ctx context.Context, goal int) (int, error) {
-	ctx, done := g.opMgr.New(ctx)
-	defer done()
-
-	pos, err := g.goToPositionOp(ctx, goal)
-	if err == nil {
-		g.unsettled.Store(false)
-	}
-	return pos, err
-}
-
-func (g *myGripper) goToPositionOp(ctx context.Context, goal int) (int, error) {
+func (g *myGripper) goToPosition(ctx context.Context, goal int) (pos int, err error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -566,6 +550,11 @@ func (g *myGripper) goToPositionOp(ctx context.Context, goal int) (int, error) {
 		return 0, err
 	}
 	g.unsettled.Store(true)
+	defer func() {
+		if err == nil {
+			g.unsettled.Store(false)
+		}
+	}()
 	if err := x.setGripperPosition(ctx, uint32(goal)); err != nil { //nolint:gosec // goal is 0..850.
 		return 0, err
 	}
@@ -651,7 +640,9 @@ func (g *myGripper) DoCommand(ctx context.Context, cmd map[string]any) (map[stri
 	}
 	if posF, ok := cmd["set"].(float64); ok {
 		deprecated := g.positionCmdDeprecated("set")
-		if err := g.moveTo(ctx, int(posF)); err != nil {
+		moveCtx, done := g.opMgr.New(ctx)
+		defer done()
+		if _, err := g.goToPosition(moveCtx, int(posF)); err != nil {
 			return nil, err
 		}
 		pos, err := g.getPosition(ctx)
