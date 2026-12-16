@@ -31,6 +31,22 @@ func (e *exitTimer) cancel() {
 	}
 }
 
+// errManualMode is returned by a move requested while the arm is in manual mode.
+var errManualMode = errors.New("the arm is in manual mode: exit it with SetManualMode(false) or the " +
+	exitManualModeKey + " DoCommand before moving it")
+
+// rejectInManualMode fails when the controller reports manual mode. Someone may
+// be guiding the arm by hand, and a move would make it go stiff and drive it
+// under power, so leaving manual mode has to be its own request. When the
+// rich report is unavailable the mode is unknown and the move goes ahead, as
+// the module must keep working without the rich report port.
+func (x *xArm) rejectInManualMode(ctx context.Context) error {
+	if on, err := x.ManualMode(ctx, nil); err == nil && on {
+		return errManualMode
+	}
+	return nil
+}
+
 func (x *xArm) ManualMode(ctx context.Context, extra map[string]any) (bool, error) {
 	r, err := x.reportAfterStateWrite(ctx)
 	if err != nil {

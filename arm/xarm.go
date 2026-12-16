@@ -991,7 +991,7 @@ func (x *xArm) DoCommand(ctx context.Context, cmd map[string]any) (map[string]an
 	}
 
 	if _, ok := cmd[enterManualModeKey]; ok {
-		if err := x.enterManualMode(ctx); err != nil {
+		if err := x.SetManualMode(ctx, true, 0, nil); err != nil {
 			return nil, err
 		}
 		resp["status"] = "entered manual mode"
@@ -999,7 +999,7 @@ func (x *xArm) DoCommand(ctx context.Context, cmd map[string]any) (map[string]an
 	}
 
 	if _, ok := cmd[exitManualModeKey]; ok {
-		if err := x.exitManualMode(ctx); err != nil {
+		if err := x.SetManualMode(ctx, false, 0, nil); err != nil {
 			return nil, err
 		}
 		resp["status"] = "exited manual mode"
