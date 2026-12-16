@@ -132,7 +132,6 @@ type myGripper struct {
 
 	opMgr               *operation.SingleOperationManager
 	unsettled           atomic.Bool
-	positionModeReady   atomic.Bool
 	warnPositionCmdOnce sync.Once
 
 	detected       detectedGripper
@@ -291,7 +290,7 @@ func (g *myGripper) SetPercentOpen(ctx context.Context, percentOpen float64, ext
 // the grasp from a 0->1 enable transition, so a G2 retargeted that way at teleop
 // rates (~20 Hz) barely moves until the stream pauses. The first position move
 // after a force-block move clears the control mode and restores the speed once;
-// see goToPositionOp.
+// see setupGripper.
 func (g *myGripper) moveTo(ctx context.Context, goal int) error {
 	_, err := g.goToPosition(ctx, goal)
 	return err
@@ -548,8 +547,6 @@ func (g *myGripper) goToPosition(ctx context.Context, goal int) (int, error) {
 	pos, err := g.goToPositionOp(ctx, goal)
 	if err == nil {
 		g.unsettled.Store(false)
-	} else if ctx.Err() == nil {
-		g.positionModeReady.Store(false)
 	}
 	return pos, err
 }
@@ -562,14 +559,8 @@ func (g *myGripper) goToPositionOp(ctx context.Context, goal int) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	// Only the first move after a force-block write (G2 Open/Grab, grab_with_torque,
-	// a reconnect) or a failed move pays for setup; setupGripper then clears FnC00
-	// and re-applies the Fn303 speed the block reset. Streamed moves skip it.
-	if !g.positionModeReady.Load() || x.gripperControlMode.Load() {
-		if err := x.setupGripper(ctx); err != nil {
-			return 0, err
-		}
-		g.positionModeReady.Store(true)
+	if err := x.setupGripper(ctx); err != nil {
+		return 0, err
 	}
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -740,7 +731,6 @@ func (g *myGripper) holdPosition(ctx context.Context) error {
 		return writeForceControlBlock(ctx, x, g.speed, g.force, target)
 	}
 	if err := x.setupGripper(ctx); err != nil {
-		g.positionModeReady.Store(false)
 		return err
 	}
 	return x.setGripperPosition(ctx, target)

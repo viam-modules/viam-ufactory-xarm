@@ -156,6 +156,10 @@ type xArm struct {
 	// is unknown after a controller reboot, so it is set on every connection reset and the next
 	// gripper setup clears it.
 	gripperControlMode atomic.Bool
+	// gripperPositionReady is true only while the gripper is known to be enabled, in position
+	// mode, and out of the FnCxx control mode, so setupGripper can skip its writes. Any write that
+	// may undo that, a failed gripper exchange, and a connection reset clear it.
+	gripperPositionReady atomic.Bool
 	// gripperSpeed is the last speed written to the gripper's Fn303 register, or 0 if none was
 	// ever set. Clearing the FnCxx control mode and rebooting the controller both reset Fn303,
 	// so we need this to put it back.

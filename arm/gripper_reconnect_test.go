@@ -177,12 +177,8 @@ func TestSetupGripperRestoresSpeedAfterReconnect(t *testing.T) {
 	test.That(t, x.setGripperSpeed(ctx, 3000), test.ShouldBeNil)
 	bus.take()
 
-	plainSetup := []gripperWrite{
-		{gripperEnableReg, []uint16{1}},
-		{gripperModeReg, []uint16{0}},
-	}
 	test.That(t, x.setupGripper(ctx), test.ShouldBeNil)
-	test.That(t, bus.take(), test.ShouldResemble, plainSetup)
+	test.That(t, bus.take(), test.ShouldBeEmpty)
 
 	// how a controller reboot surfaces: an I/O error resets the socket
 	x.gripperConn.lock.Lock()
@@ -190,8 +186,69 @@ func TestSetupGripperRestoresSpeedAfterReconnect(t *testing.T) {
 	x.gripperConn.lock.Unlock()
 
 	test.That(t, x.setupGripper(ctx), test.ShouldBeNil)
-	test.That(t, bus.take(), test.ShouldResemble, append([]gripperWrite{
+	test.That(t, bus.take(), test.ShouldResemble, []gripperWrite{
 		{gripperControlModeReg, []uint16{0}},
 		{gripperSpeedReg, []uint16{3000}},
-	}, plainSetup...))
+		{gripperEnableReg, []uint16{1}},
+		{gripperModeReg, []uint16{0}},
+	})
+}
+
+func TestSetupGripperRerunsAfterWritesThatLeavePositionMode(t *testing.T) {
+	ctx := context.Background()
+	plainSetup := []gripperWrite{
+		{gripperEnableReg, []uint16{1}},
+		{gripperModeReg, []uint16{0}},
+	}
+	for _, tc := range []struct {
+		name  string
+		write gripperWrite
+		setup []gripperWrite
+	}{
+		{"force block", gripperWrite{gripperControlModeReg, []uint16{1, 2000, 50, 0, 0}},
+			append([]gripperWrite{{gripperControlModeReg, []uint16{0}}}, plainSetup...)},
+		{"disable", gripperWrite{gripperEnableReg, []uint16{0}}, plainSetup},
+		{"speed mode", gripperWrite{gripperModeReg, []uint16{1}}, plainSetup},
+		{"error reset", gripperWrite{gripperResetErrorReg, []uint16{1}}, plainSetup},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := logging.NewTestLogger(t)
+			bus := &fakeGripperBus{}
+			x := &xArm{logger: logger}
+			x.gripperConn = newModbusConn(bus.serve(t), logger, nil)
+			test.That(t, x.setupGripper(ctx), test.ShouldBeNil)
+			test.That(t, x.writeGripperRegisters(ctx, tc.write.addr, tc.write.values), test.ShouldBeNil)
+			bus.take()
+
+			test.That(t, x.setupGripper(ctx), test.ShouldBeNil)
+			test.That(t, bus.take(), test.ShouldResemble, tc.setup)
+		})
+	}
+}
+
+func TestSetupGripperRerunsAfterFailedExchange(t *testing.T) {
+	ctx := context.Background()
+	logger := logging.NewTestLogger(t)
+	bus := &fakeGripperBus{}
+	x := &xArm{logger: logger}
+	live := newModbusConn(bus.serve(t), logger, nil)
+	x.gripperConn = live
+	test.That(t, x.setupGripper(ctx), test.ShouldBeNil)
+	bus.take()
+
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
+	test.That(t, err, test.ShouldBeNil)
+	dead := ln.Addr().String()
+	test.That(t, ln.Close(), test.ShouldBeNil)
+	x.gripperConn = newModbusConn(dead, logger, nil)
+	_, err = x.getGripperPosition(ctx)
+	test.That(t, err, test.ShouldNotBeNil)
+
+	x.gripperConn = live
+	test.That(t, x.setupGripper(ctx), test.ShouldBeNil)
+	test.That(t, bus.take(), test.ShouldResemble, []gripperWrite{
+		{gripperEnableReg, []uint16{1}},
+		{gripperModeReg, []uint16{0}},
+	})
 }

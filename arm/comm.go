@@ -293,6 +293,7 @@ func (x *xArm) getErrorParams(ctx context.Context) ([]byte, error) {
 func (x *xArm) forgetControllerState() {
 	x.payloadChecked.Store(false)
 	x.gripperControlMode.Store(true)
+	x.gripperPositionReady.Store(false)
 }
 
 func (x *xArm) connect(ctx context.Context) error {
@@ -1338,12 +1339,16 @@ func (x *xArm) IsMoving(ctx context.Context) (bool, error) {
 	return x.opMgr.OpRunning(), nil
 }
 
-// setupGripper puts the gripper in the state a plain Fn700 position move expects.
+// setupGripper puts the gripper in the state a plain Fn700 position move expects. It writes
+// nothing while gripperPositionReady holds.
 //
 // Touching the FnCxx control-mode block resets the gripper's Fn303 speed, so the control-mode
 // clear is conditional and is followed by re-applying the configured speed. Clearing it on every
 // gripper operation silently discards whatever `gripper_speed` the user asked for.
 func (x *xArm) setupGripper(ctx context.Context) error {
+	if x.gripperPositionReady.Load() {
+		return nil
+	}
 	if x.gripperControlMode.Load() {
 		if err := x.disableGripperControlMode(ctx); err != nil {
 			return err
@@ -1358,6 +1363,7 @@ func (x *xArm) setupGripper(ctx context.Context) error {
 	if err := x.setGripperMode(ctx, false); err != nil {
 		return err
 	}
+	x.gripperPositionReady.Store(true)
 	return nil
 }
 
@@ -1402,7 +1408,14 @@ func (x *xArm) gripperSend(ctx context.Context, c cmd) (cmd, error) {
 	if x.closed.Load() {
 		return cmd{}, errors.New("closed")
 	}
-	return x.gripperConn.send(ctx, c, true)
+	res, err := x.gripperConn.send(ctx, c, true)
+	// A cancelled exchange keeps readiness: streamed moves cancel each other constantly, and
+	// paying for setup after each one stalls the jaws. An exchange cut short by I/O resets the
+	// connection, which clears it anyway.
+	if err != nil && ctx.Err() == nil {
+		x.gripperPositionReady.Store(false)
+	}
+	return res, err
 }
 
 // Gripper-bus registers.
@@ -1419,8 +1432,8 @@ const (
 // writeGripperRegisters writes consecutive holding registers over the gripper
 // bus.
 //
-// The two cached values the arm keeps — gripperControlMode and gripperSpeed —
-// are updated here rather than by callers.
+// The cached values the arm keeps — gripperControlMode, gripperSpeed and
+// gripperPositionReady — are updated here rather than by callers.
 func (x *xArm) writeGripperRegisters(ctx context.Context, addr uint16, values []uint16) error {
 	if len(values) == 0 || len(values) > 127 {
 		return fmt.Errorf("gripper register 0x%04X write: bad value count %d", addr, len(values))
@@ -1440,6 +1453,9 @@ func (x *xArm) writeGripperRegisters(ctx context.Context, addr uint16, values []
 	if addr == gripperControlModeReg && first != 0 {
 		x.gripperControlMode.Store(true)
 	}
+	if leavesPositionMode(addr, first) {
+		x.gripperPositionReady.Store(false)
+	}
 	if _, err := x.gripperSend(ctx, c); err != nil {
 		return err
 	}
@@ -1450,6 +1466,20 @@ func (x *xArm) writeGripperRegisters(ctx context.Context, addr uint16, values []
 		x.gripperSpeed.Store(uint32(first))
 	}
 	return nil
+}
+
+// leavesPositionMode reports whether a write whose first value is first may leave the gripper
+// disabled, out of position mode, or in the FnCxx control mode.
+func leavesPositionMode(addr, first uint16) bool {
+	switch addr {
+	case gripperControlModeReg, gripperModeReg:
+		return first != 0
+	case gripperEnableReg:
+		return first == 0
+	case gripperResetErrorReg:
+		return true
+	}
+	return false
 }
 
 // resetGripperError clears the gripper's latched error, which leaves it
