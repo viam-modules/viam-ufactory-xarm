@@ -140,9 +140,28 @@ func awaitMove(t *testing.T, ch <-chan error) error {
 	}
 }
 
-func nativeTarget(g *myGripper, percent float64) int {
-	closed := g.closedPosition()
-	return closed + int(math.Round(percent*float64(fullyOpenPosition-closed)))
+func TestPercentPositionMapping(t *testing.T) {
+	for _, tc := range []struct {
+		closed  int
+		percent float64
+		pos     int
+	}{
+		{2, 0, 2},
+		{2, 0.5, 421},
+		{2, 1, fullyOpenPosition},
+		{0, 0, 0},
+		{0, 0.25, 210},
+		{0, 1, fullyOpenPosition},
+	} {
+		t.Run(fmt.Sprintf("%d/%v", tc.closed, tc.percent), func(t *testing.T) {
+			test.That(t, percentToPosition(tc.closed, tc.percent), test.ShouldEqual, tc.pos)
+			test.That(t, positionToPercent(tc.closed, tc.pos), test.ShouldAlmostEqual, tc.percent, 0.002)
+		})
+	}
+	for _, closed := range []int{0, 2} {
+		test.That(t, positionToPercent(closed, closed-5), test.ShouldEqual, 0)
+		test.That(t, positionToPercent(closed, fullyOpenPosition+10), test.ShouldEqual, 1)
+	}
 }
 
 func TestGripperSetPercentOpenMapping(t *testing.T) {
@@ -224,7 +243,7 @@ func TestGripperNewerSetPercentOpenReplacesOlder(t *testing.T) {
 
 			test.That(t, awaitMove(t, older), test.ShouldBeError, context.Canceled)
 			test.That(t, awaitMove(t, newer), test.ShouldBeNil)
-			test.That(t, bus.targets(), test.ShouldResemble, []int{fullyOpenPosition, nativeTarget(g, 0.25)})
+			test.That(t, bus.targets(), test.ShouldResemble, []int{fullyOpenPosition, percentToPosition(g.closedPosition(), 0.25)})
 			waitFor(t, "IsMoving to clear", func() bool { return !isMoving(t, g) })
 		})
 	}

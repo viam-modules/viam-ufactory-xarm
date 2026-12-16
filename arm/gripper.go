@@ -289,8 +289,7 @@ func (g *myGripper) SetPercentOpen(ctx context.Context, percentOpen float64, ext
 	}
 	ctx, done := g.opMgr.New(ctx)
 	defer done()
-	closed := g.closedPosition()
-	_, err := g.goToPosition(ctx, closed+int(math.Round(percentOpen*float64(fullyOpenPosition-closed))))
+	_, err := g.goToPosition(ctx, percentToPosition(g.closedPosition(), percentOpen))
 	return err
 }
 
@@ -301,8 +300,17 @@ func (g *myGripper) PercentOpen(ctx context.Context, extra map[string]any) (floa
 	if err != nil {
 		return 0, err
 	}
-	closed := g.closedPosition()
-	return math.Max(0, math.Min(1, float64(pos-closed)/float64(fullyOpenPosition-closed))), nil
+	return positionToPercent(g.closedPosition(), pos), nil
+}
+
+// percentToPosition maps percent in [0, 1] onto the raw jaw position, from closed to fullyOpenPosition.
+func percentToPosition(closed int, percent float64) int {
+	return closed + int(math.Round(percent*float64(fullyOpenPosition-closed)))
+}
+
+// positionToPercent is the inverse of percentToPosition, clamped to [0, 1].
+func positionToPercent(closed, pos int) float64 {
+	return math.Max(0, math.Min(1, float64(pos-closed)/float64(fullyOpenPosition-closed)))
 }
 
 // Properties reports that the standard gripper supports percent-open control.
