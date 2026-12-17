@@ -224,26 +224,26 @@ func (g *myVacuumGripper) DoCommand(ctx context.Context, cmd map[string]any) (ma
 	return map[string]any{}, nil
 }
 
-// SetPercentOpen is not implemented, so viam-server falls back to Open and Grab.
-func (g *myVacuumGripper) SetPercentOpen(context.Context, float64, map[string]any) error {
-	return rdkgrpc.UnimplementedError
-}
-
-// PercentOpen is not implemented.
-func (g *myVacuumGripper) PercentOpen(context.Context, map[string]any) (float64, error) {
-	return 0, rdkgrpc.UnimplementedError
-}
-
-// Properties says the gripper moves between open and closed only.
-func (g *myVacuumGripper) Properties(context.Context, map[string]any) (gripper.Properties, error) {
-	return gripper.Properties{}, nil
-}
-
 func (g *myVacuumGripper) IsMoving(context.Context) (bool, error) {
 	return g.opMgr.OpRunning(), nil
 }
 
-// Stop cancels the call in flight and leaves the suction as it is, so a held part is not dropped.
+// SetPercentOpen is unsupported on the binary vacuum: viam-server falls back to Grab below 0.5 and Open at 0.5 and above.
+func (g *myVacuumGripper) SetPercentOpen(context.Context, float64, map[string]any) error {
+	return rdkgrpc.UnimplementedError
+}
+
+// PercentOpen is unsupported: the vacuum has no opening to report.
+func (g *myVacuumGripper) PercentOpen(context.Context, map[string]any) (float64, error) {
+	return 0, rdkgrpc.UnimplementedError
+}
+
+// Properties reports that the vacuum gripper does not support percent-open control.
+func (g *myVacuumGripper) Properties(context.Context, map[string]any) (gripper.Properties, error) {
+	return gripper.Properties{PercentOpenSupported: false}, nil
+}
+
+// Stop cancels any call in flight and leaves the vacuum as it is, so a held part is not dropped.
 func (g *myVacuumGripper) Stop(ctx context.Context, _ map[string]any) error {
 	g.opMgr.CancelRunning(ctx)
 	return nil
