@@ -3,7 +3,6 @@ package arm
 import (
 	"context"
 	"fmt"
-	"sync/atomic"
 	"time"
 
 	"github.com/golang/geo/r3"
@@ -11,6 +10,7 @@ import (
 	"go.viam.com/rdk/components/gripper"
 	rdkgrpc "go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
+	"go.viam.com/rdk/operation"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/spatialmath"
@@ -106,6 +106,7 @@ func newVacuumGripper(ctx context.Context, deps resource.Dependencies, config re
 		model:   config.Model,
 		mf:      mf,
 		useMesh: useMesh,
+		opMgr:   operation.NewSingleOperationManager(),
 	}
 
 	g.arm, err = arm.FromProvider(deps, newConf.Arm)
@@ -133,7 +134,7 @@ type myVacuumGripper struct {
 
 	arm arm.Arm
 
-	isMoving atomic.Bool
+	opMgr *operation.SingleOperationManager
 
 	detected       detectedGripper
 	connType       connectionType
@@ -143,8 +144,8 @@ type myVacuumGripper struct {
 }
 
 func (g *myVacuumGripper) Grab(ctx context.Context, extra map[string]any) (bool, error) {
-	g.isMoving.Store(true)
-	defer g.isMoving.Store(false)
+	ctx, done := g.opMgr.New(ctx)
+	defer done()
 
 	{
 		_, err := g.arm.DoCommand(ctx, map[string]any{
@@ -179,8 +180,8 @@ func (g *myVacuumGripper) Grab(ctx context.Context, extra map[string]any) (bool,
 const defaultVacuumSealTimeout = 100 * time.Millisecond
 
 func (g *myVacuumGripper) Open(ctx context.Context, extra map[string]any) error {
-	g.isMoving.Store(true)
-	defer g.isMoving.Store(false)
+	ctx, done := g.opMgr.New(ctx)
+	defer done()
 
 	{
 		_, err := g.arm.DoCommand(ctx, map[string]any{
@@ -239,11 +240,12 @@ func (g *myVacuumGripper) Properties(context.Context, map[string]any) (gripper.P
 }
 
 func (g *myVacuumGripper) IsMoving(context.Context) (bool, error) {
-	return g.isMoving.Load(), nil
+	return g.opMgr.OpRunning(), nil
 }
 
-func (g *myVacuumGripper) Stop(context.Context, map[string]any) error {
-	// TODO(erh): fix me
+// Stop cancels the call in flight and leaves the suction as it is, so a held part is not dropped.
+func (g *myVacuumGripper) Stop(ctx context.Context, _ map[string]any) error {
+	g.opMgr.CancelRunning(ctx)
 	return nil
 }
 
