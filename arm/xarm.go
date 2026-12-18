@@ -1045,7 +1045,3 @@ func (x *xArm) Name() resource.Name {
 func (x *xArm) Properties(ctx context.Context, extra map[string]any) (arm.Properties, error) {
 	return arm.Properties{SupportManualMode: true, SupportCartesianCommands: true}, nil
 }
-
-func (x *xArm) Status(_ context.Context) (map[string]any, error) {
-	return map[string]any{}, nil
-}

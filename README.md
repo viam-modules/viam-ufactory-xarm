@@ -204,6 +204,34 @@ The module reads the arm's mode, state, error codes, and per-joint servo and bra
 
 The arm fails to start if it can't connect to the report port. If the stream drops later, it reconnects in the background. Until it does, every move sets the arm up again, mode changes are not confirmed (a warning is logged), and `ManualMode` returns an error.
 
+### Status
+
+`GetStatus` reports whether the controller is reachable and free of errors and, if not, why. It reads only the latest report packet and never clears an error itself.
+
+```json
+{
+  "ready": false,
+  "not_ready_reasons": [
+    {
+      "reason": "estop",
+      "code": 1,
+      "message": "xArm: Emergency Stop Button Pushed In (C1)"
+    }
+  ]
+}
+```
+
+`ready` is true when `not_ready_reasons` is empty. Each entry has a `reason`, a `message`, and the controller's error `code` when there is one. The reasons are:
+
+| Reason | Meaning |
+|---|---|
+| `disconnected` | No report packet in the last 2 seconds. The state of the arm is unknown. |
+| `estop` | Controller error C1, C2 or C3: an emergency stop button, IO or three-state switch. |
+| `protective_stop` | Controller error C22, C31 or C35: self collision, collision or safety boundary. The module clears these on the next command, so it usually shows only briefly. |
+| `fault` | Any other controller error. |
+
+Disabled servos, engaged brakes, a paused or stopped controller state, a warning and manual mode are not reasons, because the module clears them itself before the next move.
+
 ### DoCommand Reference
 
 The following commands are available via `DoCommand` on the arm component.
