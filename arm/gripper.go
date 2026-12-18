@@ -58,6 +58,38 @@ const (
 	defaultGripperForceG2 = 50
 )
 
+// The finger model's drive_joint is 0 rad fully open and 0.85 rad fully closed, linear in the
+// raw position as (850 - pulse) / 1000 on both G1 and G2, and percent open is pulse / 850.
+const (
+	gripperPulseMax    = 850
+	gripperDriveMaxRad = 0.85
+	// gripperGoToInputsTolerance, in raw pulses, keeps GoToInputs from chasing jitter in the
+	// reported position when the motion service repeats a target.
+	gripperGoToInputsTolerance = 10
+)
+
+// clampPulse keeps a raw position on the gripper's range, since a closed G2 reports -1.
+func clampPulse(pulse int) int {
+	return min(max(pulse, 0), gripperPulseMax)
+}
+
+func pulseToDriveAngle(pulse int) float64 {
+	return float64(gripperPulseMax-clampPulse(pulse)) / 1000
+}
+
+func driveAngleToPulse(q float64) int {
+	q = min(max(q, 0), gripperDriveMaxRad)
+	return int(math.Round(gripperPulseMax - q*1000))
+}
+
+func pulseToPercentOpen(pulse int) float64 {
+	return float64(clampPulse(pulse)) / gripperPulseMax
+}
+
+func percentOpenToPulse(percentOpen float64) int {
+	return int(math.Round(percentOpen * gripperPulseMax))
+}
+
 // gripperStatusTimeout bounds the G2 move poll, matching the SDKs' 10s default.
 const gripperStatusTimeout = 10 * time.Second
 
@@ -82,6 +114,9 @@ type GripperConfig struct {
 	// UseCollisionMeshes puts the shipped collision mesh on the model in place of the hand authored
 	// bounding boxes.
 	UseCollisionMeshes bool `json:"use_collision_meshes,omitempty"`
+	// MovingFingers makes the jaw opening a kinematic input, so the fingers move in the model
+	// and the motion planner may open or close them. Standard gripper only.
+	MovingFingers bool `json:"moving_fingers,omitempty"`
 	// MeshDecimationRatio is the share of the mesh's triangles kept, 0.1 when unset or 0, and 1
 	// keeps every triangle.
 	MeshDecimationRatio *float64 `json:"mesh_decimation_ratio,omitempty"`
@@ -158,6 +193,9 @@ func newGripperLite(ctx context.Context, deps resource.Dependencies, config reso
 	}
 
 	useMesh := wantsMesh(config, newConf.UseCollisionMeshes, logger)
+	if newConf.MovingFingers {
+		logger.Warn("moving_fingers is only supported on the standard gripper, ignoring it")
+	}
 	mf, err := newGripperKinematics(ModelNameGripperLite, useMesh, newConf.MeshDecimationRatio, liteGripperGeometries)
 	if err != nil {
 		return nil, fmt.Errorf("gripper_lite kinematics: %w", err)
@@ -355,9 +393,7 @@ func newGripper(ctx context.Context, deps resource.Dependencies, config resource
 		logger.Warn("gripper: only the G1 mesh ships, so this G2 will report G1 collision geometry; " +
 			"unset use_collision_meshes to get the G2 bounding boxes")
 	}
-	mf, err := newGripperKinematics(ModelNameGripper, useMesh, newConf.MeshDecimationRatio, func() ([]spatialmath.Geometry, error) {
-		return standardGripperGeometries(submodel)
-	})
+	mf, err := newStandardGripperKinematics(newConf, submodel, useMesh)
 	if err != nil {
 		return nil, fmt.Errorf("gripper kinematics: %w", err)
 	}
@@ -781,19 +817,27 @@ func (g *myGripper) DoCommand(ctx context.Context, cmd map[string]any) (map[stri
 	return map[string]any{}, nil
 }
 
-// SetPercentOpen is not implemented, so viam-server falls back to Open and Grab.
-func (g *myGripper) SetPercentOpen(context.Context, float64, map[string]any) error {
-	return rdkgrpc.UnimplementedError
+// SetPercentOpen moves the jaws to a fraction of their stroke, 0 closed and 1 open, on the same
+// raw position scale the finger model uses.
+func (g *myGripper) SetPercentOpen(ctx context.Context, percentOpen float64, _ map[string]any) error {
+	if math.IsNaN(percentOpen) || percentOpen < 0 || percentOpen > 1 {
+		return fmt.Errorf("percent open must be between 0 and 1, got %v", percentOpen)
+	}
+	return g.moveToPulse(ctx, percentOpenToPulse(percentOpen), 0)
 }
 
-// PercentOpen is not implemented.
-func (g *myGripper) PercentOpen(context.Context, map[string]any) (float64, error) {
-	return 0, rdkgrpc.UnimplementedError
+// PercentOpen is the measured opening of the jaws, 0 closed and 1 open.
+func (g *myGripper) PercentOpen(ctx context.Context, _ map[string]any) (float64, error) {
+	pos, err := g.getPosition(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("reading the gripper position: %w", err)
+	}
+	return pulseToPercentOpen(pos), nil
 }
 
-// Properties says the gripper moves between open and closed only.
+// Properties says the standard gripper reports and takes a percent open.
 func (g *myGripper) Properties(context.Context, map[string]any) (gripper.Properties, error) {
-	return gripper.Properties{}, nil
+	return gripper.Properties{PercentOpenSupported: true}, nil
 }
 
 func (g *myGripper) IsMoving(context.Context) (bool, error) {
@@ -806,43 +850,116 @@ func (g *myGripper) Stop(context.Context, map[string]any) error {
 }
 
 func (g *myGripper) Geometries(ctx context.Context, _ map[string]any) ([]spatialmath.Geometry, error) {
-	if g.useMesh {
-		gif, err := g.mf.Geometries(make([]referenceframe.Input, len(g.mf.DoF())))
-		if err != nil {
-			return nil, err
-		}
-		return gif.Geometries(), nil
+	if len(g.mf.DoF()) == 0 && !g.useMesh {
+		return standardGripperGeometries(g.submodel())
 	}
-	return standardGripperGeometries(g.submodel())
+	inputs, err := g.CurrentInputs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	gif, err := g.mf.Geometries(inputs)
+	if err != nil {
+		return nil, err
+	}
+	return gif.Geometries(), nil
 }
 
 func (g *myGripper) Kinematics(ctx context.Context) (referenceframe.Model, error) {
 	return g.mf, nil
 }
 
+// CurrentInputs is the drive_joint angle when the fingers move, and nothing otherwise.
 func (g *myGripper) CurrentInputs(ctx context.Context) ([]referenceframe.Input, error) {
-	return []referenceframe.Input{}, nil
+	if len(g.mf.DoF()) == 0 {
+		return []referenceframe.Input{}, nil
+	}
+	pos, err := g.getPosition(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("reading the gripper position: %w", err)
+	}
+	return []referenceframe.Input{pulseToDriveAngle(pos)}, nil
 }
 
+// GoToInputs moves the jaws to the last requested drive_joint angle. The motion service calls it
+// with the inputs unchanged as well, so a target within the tolerance is left alone.
 func (g *myGripper) GoToInputs(ctx context.Context, inputs ...[]referenceframe.Input) error {
-	return nil
+	if len(g.mf.DoF()) == 0 || len(inputs) == 0 {
+		return nil
+	}
+	last := inputs[len(inputs)-1]
+	if len(last) != len(g.mf.DoF()) {
+		return fmt.Errorf("gripper expects %d input, got %d", len(g.mf.DoF()), len(last))
+	}
+	return g.moveToPulse(ctx, driveAngleToPulse(last[0]), gripperGoToInputsTolerance)
+}
+
+// moveToPulse moves the jaws to a raw position unless they are already within tolerance of it.
+func (g *myGripper) moveToPulse(ctx context.Context, goal, tolerance int) error {
+	pos, err := g.getPosition(ctx)
+	if err != nil {
+		return fmt.Errorf("reading the gripper position: %w", err)
+	}
+	if abs(clampPulse(pos)-goal) <= tolerance {
+		return nil
+	}
+	if g.submodel() == submodelG2 {
+		_, err = g.moveG2(ctx, goal)
+		return err
+	}
+	_, err = g.goToPosition(ctx, goal)
+	return err
+}
+
+func abs(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 func (g *myGripper) Status(_ context.Context) (map[string]any, error) {
 	return map[string]any{}, nil
 }
 
+// newStandardGripperKinematics is the zero DoF model, boxes or the shipped mesh, unless
+// moving_fingers is set, when it is the finger model with the mesh or the case box as its body.
+func newStandardGripperKinematics(conf *GripperConfig, submodel string, useMesh bool) (referenceframe.Model, error) {
+	if !conf.MovingFingers {
+		return newGripperKinematics(ModelNameGripper, useMesh, conf.MeshDecimationRatio, func() ([]spatialmath.Geometry, error) {
+			return standardGripperGeometries(submodel)
+		})
+	}
+	if useMesh {
+		ratio := defaultMeshDecimationRatio
+		if conf.MeshDecimationRatio != nil {
+			ratio = *conf.MeshDecimationRatio
+		}
+		return loadKinematics(gripperFingersFile, ModelNameGripper, decimateAllCollisions(ratio))
+	}
+	return loadKinematics(gripperFingersFile, ModelNameGripper, caseBoxBody(submodel))
+}
+
+const standardGripperCaseLabel = "case-gripper"
+
+func standardGripperCaseSize(version string) r3.Vector {
+	if version == submodelG2 {
+		return r3.Vector{X: 75, Y: 110, Z: 110}
+	}
+	return r3.Vector{X: 50, Y: 100, Z: 100}
+}
+
+// standardGripperGeometries is the hand authored case and claws, the model when neither
+// moving_fingers nor use_collision_meshes is set.
 func standardGripperGeometries(version string) ([]spatialmath.Geometry, error) {
-	caseBoxSize := r3.Vector{X: 50, Y: 100, Z: 100}
+	caseBoxSize := standardGripperCaseSize(version)
 	clawSize := r3.Vector{X: 40, Y: 170, Z: 105}
 	if version == submodelG2 {
-		caseBoxSize = r3.Vector{X: 75, Y: 110, Z: 110}
 		clawSize = r3.Vector{X: 45, Y: 120, Z: 112}
 	}
 
 	caseBox, err := spatialmath.NewBox(
 		spatialmath.NewPoseFromPoint(r3.Vector{X: 0, Y: 0, Z: caseBoxSize.Z / -2}),
-		caseBoxSize, "case-gripper")
+		caseBoxSize, standardGripperCaseLabel)
 	if err != nil {
 		return nil, err
 	}

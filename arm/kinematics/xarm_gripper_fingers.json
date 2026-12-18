@@ -1,0 +1,377 @@
+{
+  "name": "xarm_gripper_fingers",
+  "links": [
+    {
+      "id": "world_joint",
+      "parent": "world",
+      "pose": {
+        "translation": {},
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "xarm_gripper_base_link",
+      "parent": "world_joint",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "o_z": 1
+          },
+          "mesh": {
+            "content_type": "stl",
+            "original_file_source_path_diagnostic": "../meshes/xarm_grippermeshes/base_link.stl"
+          },
+          "label": "xarm_gripper_base_link"
+        }
+      ]
+    },
+    {
+      "id": "left_outer_knuckle_mount",
+      "parent": "xarm_gripper_base_link",
+      "pose": {
+        "translation": {
+          "y": 35,
+          "z": 59.098
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "left_outer_knuckle_mount_link",
+      "parent": "left_outer_knuckle_mount",
+      "pose": {
+        "translation": {}
+      }
+    },
+    {
+      "id": "left_outer_knuckle",
+      "parent": "drive_joint",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "y": 22.29,
+            "z": 13.25,
+            "o_y": 0.644814068,
+            "o_z": 0.764339465,
+            "theta": -90
+          },
+          "box": {
+            "dims_mm": {
+              "x": 11.8,
+              "y": 35,
+              "z": 73
+            }
+          },
+          "label": "left_outer_knuckle"
+        }
+      ]
+    },
+    {
+      "id": "left_finger_joint_origin",
+      "parent": "left_outer_knuckle",
+      "pose": {
+        "translation": {
+          "y": 35.465,
+          "z": 42.039
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "left_finger",
+      "parent": "left_finger_joint",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "y": -10.04,
+            "z": 27.54,
+            "o_z": 1
+          },
+          "box": {
+            "dims_mm": {
+              "x": 32,
+              "y": 31.93,
+              "z": 66.93
+            }
+          },
+          "label": "left_finger"
+        }
+      ]
+    },
+    {
+      "id": "left_inner_knuckle_mount",
+      "parent": "xarm_gripper_base_link",
+      "pose": {
+        "translation": {
+          "y": 20,
+          "z": 74.098
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "left_inner_knuckle_mount_link",
+      "parent": "left_inner_knuckle_mount",
+      "pose": {
+        "translation": {}
+      }
+    },
+    {
+      "id": "left_inner_knuckle",
+      "parent": "left_inner_knuckle_joint",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "y": 17.73,
+            "z": 21.02,
+            "o_y": 0.644814068,
+            "o_z": 0.764339465,
+            "theta": -90
+          },
+          "box": {
+            "dims_mm": {
+              "x": 28.2,
+              "y": 12,
+              "z": 67
+            }
+          },
+          "label": "left_inner_knuckle"
+        }
+      ]
+    },
+    {
+      "id": "right_outer_knuckle_mount",
+      "parent": "xarm_gripper_base_link",
+      "pose": {
+        "translation": {
+          "y": -35,
+          "z": 59.098
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "right_outer_knuckle_mount_link",
+      "parent": "right_outer_knuckle_mount",
+      "pose": {
+        "translation": {}
+      }
+    },
+    {
+      "id": "right_outer_knuckle",
+      "parent": "right_outer_knuckle_joint",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "y": -22.29,
+            "z": 13.25,
+            "o_y": -0.644814068,
+            "o_z": 0.764339465,
+            "theta": 90
+          },
+          "box": {
+            "dims_mm": {
+              "x": 11.8,
+              "y": 35,
+              "z": 73
+            }
+          },
+          "label": "right_outer_knuckle"
+        }
+      ]
+    },
+    {
+      "id": "right_finger_joint_origin",
+      "parent": "right_outer_knuckle",
+      "pose": {
+        "translation": {
+          "y": -35.465,
+          "z": 42.039
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "right_finger",
+      "parent": "right_finger_joint",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "y": 10.04,
+            "z": 27.54,
+            "o_z": 1
+          },
+          "box": {
+            "dims_mm": {
+              "x": 32,
+              "y": 31.93,
+              "z": 66.93
+            }
+          },
+          "label": "right_finger"
+        }
+      ]
+    },
+    {
+      "id": "right_inner_knuckle_mount",
+      "parent": "xarm_gripper_base_link",
+      "pose": {
+        "translation": {
+          "y": -20,
+          "z": 74.098
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "right_inner_knuckle_mount_link",
+      "parent": "right_inner_knuckle_mount",
+      "pose": {
+        "translation": {}
+      }
+    },
+    {
+      "id": "right_inner_knuckle",
+      "parent": "right_inner_knuckle_joint",
+      "pose": {
+        "translation": {}
+      },
+      "collision": [
+        {
+          "center": {
+            "y": -17.73,
+            "z": 21.02,
+            "o_y": -0.644814068,
+            "o_z": 0.764339465,
+            "theta": 90
+          },
+          "box": {
+            "dims_mm": {
+              "x": 28.2,
+              "y": 12,
+              "z": 67
+            }
+          },
+          "label": "right_inner_knuckle"
+        }
+      ]
+    },
+    {
+      "id": "joint_tcp",
+      "parent": "xarm_gripper_base_link",
+      "pose": {
+        "translation": {
+          "z": 172
+        },
+        "euler_angles": {}
+      }
+    },
+    {
+      "id": "link_tcp",
+      "parent": "joint_tcp",
+      "pose": {
+        "translation": {}
+      }
+    }
+  ],
+  "joints": [
+    {
+      "id": "drive_joint",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "parent": "left_outer_knuckle_mount_link",
+      "axis": {
+        "x": 1
+      },
+      "limits": {
+        "min": 0,
+        "max": 48.7
+      }
+    },
+    {
+      "id": "left_finger_joint",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "parent": "left_finger_joint_origin",
+      "axis": {
+        "x": -1
+      },
+      "mimic": {
+        "joint": "drive_joint",
+        "multiplier": 1,
+        "offset": 0
+      }
+    },
+    {
+      "id": "left_inner_knuckle_joint",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "parent": "left_inner_knuckle_mount_link",
+      "axis": {
+        "x": 1
+      },
+      "mimic": {
+        "joint": "drive_joint",
+        "multiplier": 1,
+        "offset": 0
+      }
+    },
+    {
+      "id": "right_outer_knuckle_joint",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "parent": "right_outer_knuckle_mount_link",
+      "axis": {
+        "x": -1
+      },
+      "mimic": {
+        "joint": "drive_joint",
+        "multiplier": 1,
+        "offset": 0
+      }
+    },
+    {
+      "id": "right_finger_joint",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "parent": "right_finger_joint_origin",
+      "axis": {
+        "x": 1
+      },
+      "mimic": {
+        "joint": "drive_joint",
+        "multiplier": 1,
+        "offset": 0
+      }
+    },
+    {
+      "id": "right_inner_knuckle_joint",
+      "type": "JOINT_TYPE_REVOLUTE",
+      "parent": "right_inner_knuckle_mount_link",
+      "axis": {
+        "x": -1
+      },
+      "mimic": {
+        "joint": "drive_joint",
+        "multiplier": 1,
+        "offset": 0
+      }
+    }
+  ],
+  "output_frames": [
+    "link_tcp"
+  ]
+}
