@@ -748,6 +748,7 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 	var anchor time.Time
 	// Each point is sent when the wait for the previous one ends, so it is due at anchor+prevTime.
 	var prevTime time.Duration
+	var lastSent []float64
 	validator := newTrajectoryStreamValidator()
 
 	velLimits, accLimits := streamLimits(x.model, mo, x.conf.streamLimitToleranceRatio())
@@ -766,7 +767,10 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 			if !ok {
 				// The client half-closed its send, so the trajectory is complete. Wait for the arm to
 				// settle before reporting done, the same tail the unary path runs.
-				return x.waitForMotionStop(ctx)
+				if lastSent == nil {
+					return nil
+				}
+				return x.waitForArrival(ctx, lastSent)
 			}
 			batch = b
 		}
@@ -806,6 +810,7 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 			if err := x.sendJointStep(ctx, p.Positions, mo); err != nil {
 				return err
 			}
+			lastSent = p.Positions
 			mv.recordSend(sendRecord{step: step, received: received, intended: intended, sent: time.Now()})
 
 			if !utils.SelectContextOrWait(ctx, time.Until(anchor.Add(p.Time))) {
@@ -1150,6 +1155,9 @@ func (x *xArm) createRawJointSteps(
 }
 
 func (x *xArm) executeInputs(ctx context.Context, rawSteps [][]float64, mo moveOptions, mv *moveRecord) error {
+	if len(rawSteps) == 0 {
+		return nil
+	}
 	if err := x.start(ctx, mo.direct); err != nil {
 		return err
 	}
@@ -1181,10 +1189,13 @@ func (x *xArm) executeInputs(ctx context.Context, rawSteps [][]float64, mo moveO
 		}
 	}
 
-	if mo.waitAtEnd {
+	if !mo.waitAtEnd {
+		return ctx.Err()
+	}
+	if mo.direct {
 		return x.waitForMotionStop(ctx)
 	}
-	return ctx.Err()
+	return x.waitForArrival(ctx, rawSteps[len(rawSteps)-1])
 }
 
 // sendJointStep encodes one set of joint angles as a single servo, or point-to-point, command and
@@ -1220,8 +1231,8 @@ func (x *xArm) sendJointStep(ctx context.Context, step []float64, mo moveOptions
 }
 
 // waitForMotionStop blocks until the arm reports it has stopped moving, polling its state register.
-// Our per-step pacing only approximates the true move duration (it tends to run ~10% short by the
-// end), so callers that must not return until the motion has actually finished wait it out here.
+// The register reports only the controller's own planned motion (position mode and queued commands);
+// a servo-mode move waits with waitForArrival instead.
 func (x *xArm) waitForMotionStop(ctx context.Context) error {
 	for ctx.Err() == nil {
 		stateCmd := x.newCmd(regMap["GetState"])
