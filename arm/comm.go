@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"slices"
@@ -204,6 +205,10 @@ func (m *modbusConn) writeBytes(ctx context.Context, c cmd) (cmd, error) {
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return cmd{}, err
+	}
+
 	b := c.bytes()
 	// add deadline so we aren't waiting forever
 	if err := m.conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
@@ -214,12 +219,16 @@ func (m *modbusConn) writeBytes(ctx context.Context, c cmd) (cmd, error) {
 		m.resetConnection()
 		return cmd{}, err
 	}
-	return m.responseInLock(ctx)
+	return m.responseInLock()
 }
 
-func (m *modbusConn) responseInLock(ctx context.Context) (cmd, error) {
-	buf, err := utils.ReadBytes(ctx, m.conn, 7)
-	if err != nil {
+// responseInLock reads the reply to the request just written. It ignores the caller's context on
+// purpose: a reply abandoned mid-read leaves its bytes on the socket, so the connection has to be
+// reset, which drops every caller sharing it and makes the arm re-push its controller settings.
+// The socket deadline set in writeBytes bounds the read instead.
+func (m *modbusConn) responseInLock() (cmd, error) {
+	buf := make([]byte, 7)
+	if _, err := io.ReadFull(m.conn, buf); err != nil {
 		m.resetConnection()
 		return cmd{}, err
 	}
@@ -228,12 +237,16 @@ func (m *modbusConn) responseInLock(ctx context.Context) (cmd, error) {
 	c.prot = binary.BigEndian.Uint16(buf[2:4])
 	c.reg = buf[6]
 	length := binary.BigEndian.Uint16(buf[4:6])
-	c.params, err = utils.ReadBytes(ctx, m.conn, int(length-1))
-	if err != nil {
+	if length == 0 {
+		m.resetConnection()
+		return cmd{}, errors.New("modbus reply header has a zero length")
+	}
+	c.params = make([]byte, length-1)
+	if _, err := io.ReadFull(m.conn, c.params); err != nil {
 		m.resetConnection()
 		return cmd{}, err
 	}
-	return c, err
+	return c, nil
 }
 
 // getErrorParams queries the GetError register on this connection. Used by

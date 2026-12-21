@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/golang/geo/r3"
@@ -14,6 +12,7 @@ import (
 	"go.viam.com/rdk/components/gripper"
 	rdkgrpc "go.viam.com/rdk/grpc"
 	"go.viam.com/rdk/logging"
+	"go.viam.com/rdk/operation"
 	"go.viam.com/rdk/referenceframe"
 	"go.viam.com/rdk/resource"
 	"go.viam.com/rdk/spatialmath"
@@ -142,8 +141,8 @@ type myGripperLite struct {
 	// useMesh is set when the model carries the shipped collision mesh rather than the boxes
 	useMesh bool
 
-	arm      arm.Arm
-	isMoving atomic.Bool
+	arm   arm.Arm
+	opMgr *operation.SingleOperationManager
 
 	detected       detectedGripper
 	releasePayload func()
@@ -164,11 +163,11 @@ func newGripperLite(ctx context.Context, deps resource.Dependencies, config reso
 	}
 
 	g := &myGripperLite{
-		name:     config.ResourceName(),
-		mf:       mf,
-		useMesh:  useMesh,
-		logger:   logger,
-		isMoving: atomic.Bool{},
+		name:    config.ResourceName(),
+		mf:      mf,
+		useMesh: useMesh,
+		logger:  logger,
+		opMgr:   operation.NewSingleOperationManager(),
 	}
 
 	g.arm, err = arm.FromProvider(deps, newConf.Arm)
@@ -183,8 +182,8 @@ func newGripperLite(ctx context.Context, deps resource.Dependencies, config reso
 }
 
 func (g *myGripperLite) Grab(ctx context.Context, extra map[string]any) (bool, error) {
-	g.isMoving.Store(true)
-	defer g.isMoving.Store(false)
+	ctx, done := g.opMgr.New(ctx)
+	defer done()
 	if _, err := g.arm.DoCommand(ctx, map[string]any{
 		gripperLiteActionKey: gripperLiteActionClose,
 	}); err != nil {
@@ -194,8 +193,8 @@ func (g *myGripperLite) Grab(ctx context.Context, extra map[string]any) (bool, e
 }
 
 func (g *myGripperLite) Open(ctx context.Context, extra map[string]any) error {
-	g.isMoving.Store(true)
-	defer g.isMoving.Store(false)
+	ctx, done := g.opMgr.New(ctx)
+	defer done()
 	_, err := g.arm.DoCommand(ctx, map[string]any{
 		gripperLiteActionKey: gripperLiteActionOpen,
 	})
@@ -264,11 +263,12 @@ func (g *myGripperLite) Properties(context.Context, map[string]any) (gripper.Pro
 }
 
 func (g *myGripperLite) IsMoving(context.Context) (bool, error) {
-	return g.isMoving.Load(), nil
+	return g.opMgr.OpRunning(), nil
 }
 
+// Stop cancels the call in flight, then drives both gripper outputs low.
 func (g *myGripperLite) Stop(ctx context.Context, extra map[string]any) error {
-	defer g.isMoving.Store(false)
+	g.opMgr.CancelRunning(ctx)
 	_, err := g.arm.DoCommand(ctx, map[string]any{
 		gripperLiteActionKey: gripperLiteActionStop,
 	})
@@ -312,8 +312,7 @@ type myGripper struct {
 
 	arm arm.Arm
 
-	goToPositionLock sync.Mutex
-	isMoving         atomic.Bool
+	opMgr *operation.SingleOperationManager
 
 	detected       detectedGripper
 	releasePayload func()
@@ -367,6 +366,7 @@ func newGripper(ctx context.Context, deps resource.Dependencies, config resource
 		mf:       mf,
 		useMesh:  useMesh,
 		arm:      a,
+		opMgr:    operation.NewSingleOperationManager(),
 		detected: detected,
 		force:    defaultGripperForceG2,
 		logger:   logger,
@@ -505,11 +505,8 @@ func writeForceControlBlock(ctx context.Context, x *xArm, speed, force uint16, p
 // moveG2 issues the force block-write and waits on the status register,
 // returning the status that ended the move.
 func (g *myGripper) moveG2(ctx context.Context, goal int) (uint16, error) {
-	g.goToPositionLock.Lock()
-	defer g.goToPositionLock.Unlock()
-
-	g.isMoving.Store(true)
-	defer g.isMoving.Store(false)
+	ctx, done := g.opMgr.New(ctx)
+	defer done()
 
 	x, err := g.bus()
 	if err != nil {
@@ -673,11 +670,8 @@ func (g *myGripper) getStatus(ctx context.Context) (uint16, error) {
 }
 
 func (g *myGripper) goToPosition(ctx context.Context, goal int) (int, error) {
-	g.goToPositionLock.Lock()
-	defer g.goToPositionLock.Unlock()
-
-	g.isMoving.Store(true)
-	defer g.isMoving.Store(false)
+	ctx, done := g.opMgr.New(ctx)
+	defer done()
 
 	x, err := g.bus()
 	if err != nil {
@@ -697,7 +691,9 @@ func (g *myGripper) goToPosition(ctx context.Context, goal int) (int, error) {
 	pollInterval := 30
 
 	for {
-		time.Sleep(time.Duration(pollInterval) * time.Millisecond)
+		if !utils.SelectContextOrWait(ctx, time.Duration(pollInterval)*time.Millisecond) {
+			return 0, ctx.Err()
+		}
 
 		pos, err := g.getPosition(ctx)
 		if err != nil {
@@ -774,8 +770,8 @@ func (g *myGripper) DoCommand(ctx context.Context, cmd map[string]any) (map[stri
 		return g.arm.DoCommand(ctx, cmd)
 	}
 	if _, ok := cmd[grabWithTorqueKey]; ok {
-		g.isMoving.Store(true)
-		defer g.isMoving.Store(false)
+		ctx, done := g.opMgr.New(ctx)
+		defer done()
 		return g.arm.DoCommand(ctx, cmd)
 	}
 	return map[string]any{}, nil
@@ -797,11 +793,13 @@ func (g *myGripper) Properties(context.Context, map[string]any) (gripper.Propert
 }
 
 func (g *myGripper) IsMoving(context.Context) (bool, error) {
-	return g.isMoving.Load(), nil
+	return g.opMgr.OpRunning(), nil
 }
 
-func (g *myGripper) Stop(context.Context, map[string]any) error {
-	// TODO(erh): fix me
+// Stop cancels the move in flight. The jaws keep heading for that move's target: the gripper
+// protocol has no stop command.
+func (g *myGripper) Stop(ctx context.Context, _ map[string]any) error {
+	g.opMgr.CancelRunning(ctx)
 	return nil
 }
 
