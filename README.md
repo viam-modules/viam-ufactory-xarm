@@ -449,6 +449,7 @@ On a G2 the module uses the force block-write for `Grab`/`Open` and reads the gr
 | `gripper_force` | int | Optional | G2 only. Grasp force as a percentage (1–100). Defaults to 50. Ignored on a G1, which has no force register. |
 | `use_collision_meshes` | bool | Optional | When `true`, reports the collision mesh the module ships instead of the default hand-authored bounding boxes. `use_urdfs` still works as this with a warning. |
 | `mesh_decimation_ratio` | float64 | Optional | With `use_collision_meshes`, the share of the mesh's triangles kept, `0.1` by default or at `0`. In `[0, 1]`, and `1` keeps every triangle. |
+| `moving_fingers` | bool | Optional | Defaults to `false`. When `true`, the gripper reports its jaw opening as a kinematic input and its fingers move with it, so collision checks see them where they are. The motion planner may open or close the jaws during a move. G1 and G2 only. |
 
 ### DoCommand
 

@@ -404,6 +404,42 @@ func vacuumTube(lengthMM float64) func(*commonpb.KinematicModel) error {
 
 const vacuumTubeLabel = "vacuum-gripper-tube"
 
+// gripperFingersFile is the standard gripper's model with its jaw as a joint, served when
+// moving_fingers is set. The fingers branch off the base beside the TCP, so the file names
+// link_tcp as its output frame.
+const gripperFingersFile = "xarm_gripper_fingers"
+
+// caseBoxBody swaps the base link's mesh for the hand authored case box and moves the model into
+// the box model's frame, mount face a case length behind the origin and the output frame at the
+// origin, so a config written for the boxes keeps its TCP when the fingers start moving.
+func caseBoxBody(submodel string) func(*commonpb.KinematicModel) error {
+	return func(pb *commonpb.KinematicModel) error {
+		size := standardGripperCaseSize(submodel)
+		box, err := spatialmath.NewBox(spatialmath.NewPoseFromPoint(r3.Vector{Z: size.Z / 2}), size, standardGripperCaseLabel)
+		if err != nil {
+			return err
+		}
+		found := 0
+		for _, link := range pb.GetLinks() {
+			switch link.GetId() {
+			case "world_joint":
+				link.Pose = &commonpb.LinkPose{Translation: &commonpb.Vector3{Z: -size.Z}}
+			case "xarm_gripper_base_link":
+				link.Collision = []*commonpb.Geometry{box.ToProtobuf()}
+			case "joint_tcp":
+				link.Pose = &commonpb.LinkPose{Translation: &commonpb.Vector3{Z: size.Z}}
+			default:
+				continue
+			}
+			found++
+		}
+		if found != 3 {
+			return fmt.Errorf("%s has %d of the three links the case box edit rewrites", gripperFingersFile, found)
+		}
+		return nil
+	}
+}
+
 // leafLink names the one link nothing hangs off, the model's TCP.
 func leafLink(pb *commonpb.KinematicModel) (string, error) {
 	parents := map[string]bool{}

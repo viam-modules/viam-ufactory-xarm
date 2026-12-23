@@ -471,6 +471,7 @@ func TestKinematicsArtifactsMatchDisk(t *testing.T) {
 	for _, a := range gripperKinematicsBase {
 		artifacts = append(artifacts, a)
 	}
+	artifacts = append(artifacts, kinematicsArtifact{file: gripperFingersFile})
 	for _, a := range artifacts {
 		got, err := readKinematics(a.file)
 		test.That(t, err, test.ShouldBeNil)

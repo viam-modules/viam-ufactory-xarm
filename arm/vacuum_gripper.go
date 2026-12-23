@@ -92,6 +92,9 @@ func newVacuumGripper(ctx context.Context, deps resource.Dependencies, config re
 	}
 
 	useMesh := wantsMesh(config, newConf.UseCollisionMeshes, logger)
+	if newConf.MovingFingers {
+		logger.Warn("moving_fingers is only supported on the standard gripper, ignoring it")
+	}
 	mf, err := newGripperKinematics(config.Model.Name, useMesh, newConf.MeshDecimationRatio, func() ([]spatialmath.Geometry, error) {
 		return vacuumGripperGeometries(config.Model, newConf.VacuumLengthMM)
 	}, vacuumTube(newConf.VacuumLengthMM))
