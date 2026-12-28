@@ -229,8 +229,9 @@ The arm fails to start if it can't connect to the report port. If the stream dro
 | `estop` | Controller error C1, C2 or C3: an emergency stop button, IO or three-state switch. |
 | `protective_stop` | Controller error C22, C31 or C35: self collision, collision or safety boundary. The module clears these on the next command, so it usually shows only briefly. |
 | `fault` | Any other controller error. |
+| `manual_mode` | The arm is in manual mode, which rejects moves until it is exited. See [Manual Mode](#manual-mode-teaching-mode). |
 
-Disabled servos, engaged brakes, a paused or stopped controller state, a warning and manual mode are not reasons, because the module clears them itself before the next move.
+Disabled servos, engaged brakes, a paused or stopped controller state and a warning are not reasons, because the module clears them itself before the next move.
 
 ### DoCommand Reference
 
@@ -334,6 +335,8 @@ xArmComponent.DoCommand(ctx, map[string]interface{}{"exit_manual_mode": true})
 
 > [!CAUTION]
 > Ensure the arm's payload and mounting orientation are correctly configured in UFACTORY Studio before entering manual mode, or gravity compensation will be inaccurate and the arm may drift. See [Gripper payload defaults](#gripper-payload-defaults) for the payload the module assumes.
+
+While the arm is in manual mode, moves fail instead of taking the arm out of it, since someone may be guiding the arm by hand. This includes manual mode started from UFACTORY Studio or the button on the arm. Exit manual mode first, with `exit_manual_mode`, `SetManualMode(false)`, or `Stop`. The check relies on the report port: while that stream is down, the module can't tell the arm is in manual mode and lets moves through. Entering manual mode fails while a move is running.
 
 Entering manual mode fails if the controller doesn't reach it, and the error says why. Entering it while the arm touches something, such as the table or a fixture, typically raises controller error C37 (Abnormal Motion in Manual Mode): as the arm goes compliant, the contact moves it in a way the controller doesn't expect, so it stops the arm and leaves it stiff. Move the arm clear of the contact and enter manual mode again.
 

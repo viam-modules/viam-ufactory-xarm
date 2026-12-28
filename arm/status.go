@@ -8,6 +8,7 @@ const (
 	reasonEStop          = "estop"
 	reasonProtectiveStop = "protective_stop"
 	reasonFault          = "fault"
+	reasonManualMode     = "manual_mode"
 )
 
 // faultReason classifies a non-zero controller error code.
@@ -42,8 +43,9 @@ func (b *blocker) statusEntry() map[string]any {
 // currentBlocker returns what stops the arm accepting a move, or nil. It reads
 // only the cached report, so it never waits on the controller.
 //
-// Servos off, brakes, controller state, warnings and mode are not blockers:
-// setupMotion fixes them before the next move.
+// Servos off, brakes, controller state, warnings and any mode but manual are
+// not blockers: setupMotion fixes them before the next move. Manual mode is,
+// because moves are rejected until something exits it.
 func (x *xArm) currentBlocker() *blocker {
 	r, _, err := x.richStream.snapshot()
 	if err != nil {
@@ -51,6 +53,9 @@ func (x *xArm) currentBlocker() *blocker {
 	}
 	if r.ErrorCode != 0 {
 		return &blocker{reason: faultReason(r.ErrorCode), code: r.ErrorCode, message: controllerError(r.ErrorCode).Error()}
+	}
+	if r.Mode == manualMode {
+		return &blocker{reason: reasonManualMode, message: errManualMode.Error()}
 	}
 	return nil
 }

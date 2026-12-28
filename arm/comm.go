@@ -655,6 +655,10 @@ func (x *xArm) internalMoveThroughJointPositions(
 	ctx, done := x.opMgr.New(ctx)
 	defer done()
 
+	if err := x.rejectInManualMode(ctx); err != nil {
+		return err
+	}
+
 	if mo.direct && len(positions) > 1 {
 		return fmt.Errorf("direct only work with 1 position, send %d", len(positions))
 	}
@@ -732,6 +736,10 @@ func (x *xArm) MoveThroughJointPositionsStreamed(
 	// again, which cancels the `ctx` returned here and drops us out of the paced wait.
 	ctx, done := x.opMgr.New(ctx)
 	defer done()
+
+	if err := x.rejectInManualMode(ctx); err != nil {
+		return err
+	}
 
 	mo := x.moveOptions(nil, extra)
 	// Streaming is always servo-mode; a paced setpoint feed has no meaning in point-to-point mode, so

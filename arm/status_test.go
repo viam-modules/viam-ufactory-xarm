@@ -103,7 +103,14 @@ func TestStatus(t *testing.T) {
 		{
 			name: "manual mode",
 			r:    richReport{Mode: manualMode, State: reportStateSleeping, EnableMask: 0x3F, BrakeMask: 0x3F},
-			want: isReady,
+			want: notReady(map[string]any{"reason": reasonManualMode, "message": errManualMode.Error()}),
+		},
+		{
+			name: "controller error in manual mode",
+			r:    richReport{Mode: manualMode, State: 4, ErrorCode: 0x25},
+			want: notReady(map[string]any{
+				"reason": reasonFault, "code": 37.0, "message": "xArm: Abnormal Motion in Manual Mode (C37)",
+			}),
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
